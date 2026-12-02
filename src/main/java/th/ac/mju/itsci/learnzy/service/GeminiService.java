@@ -231,9 +231,9 @@ public class GeminiService {
         String cachedContentName = preferFallbackFirst ? null : tryResolveContextCache(preferredUrl, systemPrompt);
         boolean usedContextCache = cachedContentName != null;
 
-        Map<String, Object> inlineRequestBody = buildChatRequestBody(systemPrompt, contents, null, 2_000, 0.35);
+        Map<String, Object> inlineRequestBody = buildChatRequestBody(systemPrompt, contents, null, 2_000, 0.25);
         Map<String, Object> primaryRequestBody = usedContextCache
-                ? buildChatRequestBody(systemPrompt, contents, cachedContentName, 2_000, 0.35)
+                ? buildChatRequestBody(systemPrompt, contents, cachedContentName, 2_000, 0.25)
                 : inlineRequestBody;
 
         try {
@@ -254,7 +254,7 @@ public class GeminiService {
                             + "); retrying with extracted text context only");
                     List<Object> textOnlyContents = stripFileDataParts(contents);
                     Map<String, Object> textOnlyBody = buildChatRequestBody(
-                            systemPrompt, textOnlyContents, null, 2_000, 0.35);
+                            systemPrompt, textOnlyContents, null, 2_000, 0.25);
                     usedContextCache = false;
                     rawResponse = generateContentWithRetry(
                             textOnlyBody, textOnlyBody, tier, preferFallbackFirst);
@@ -394,7 +394,7 @@ public class GeminiService {
 
         String cachedContentName = tryResolveContextCache(targetUrl, systemPrompt);
         boolean usedContextCache = cachedContentName != null;
-        Map<String, Object> requestBody = buildChatRequestBody(systemPrompt, contents, cachedContentName, 2_000, 0.35);
+        Map<String, Object> requestBody = buildChatRequestBody(systemPrompt, contents, cachedContentName, 2_000, 0.25);
 
         boolean emittedAnyChunk = false;
         try {

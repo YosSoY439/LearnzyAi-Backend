@@ -408,6 +408,24 @@ class LearnZySecurityAndCoreUnitTests {
         assertEquals(HttpStatus.CONFLICT, dupEx.getStatusCode());
     }
 
+    @Test
+    void appendQuizSummaryIncludesQuestionAndOptionsWithoutDuplicating() {
+        var quiz = new ChatbotController.QuickQuizData(
+                "คอลัมน์ในตารางเรียกว่าอะไร?",
+                List.of("ก. Record", "ข. Field"),
+                1);
+        String appended = ReflectionTestUtils.invokeMethod(
+                ChatbotController.class, "appendQuizSummary", "ลองเลือกคำตอบจากการ์ดด้านล่างดูนะครับ", quiz);
+        assertNotNull(appended);
+        assertTrue(appended.contains("คอลัมน์ในตารางเรียกว่าอะไร?"));
+        assertTrue(appended.contains("- ก. Record"));
+        assertTrue(appended.contains("- ข. Field"));
+
+        String alreadyHasQuestion = ReflectionTestUtils.invokeMethod(
+                ChatbotController.class, "appendQuizSummary", "คำถาม: คอลัมน์ในตารางเรียกว่าอะไร?", quiz);
+        assertEquals("คำถาม: คอลัมน์ในตารางเรียกว่าอะไร?", alreadyHasQuestion);
+    }
+
     private static UserAccount user(Long id, String role, String school) {
         UserAccount u = new UserAccount();
         u.setId(id);

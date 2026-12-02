@@ -19,6 +19,7 @@ import th.ac.mju.itsci.learnzy.repository.TutorChatMessageRepository;
 import th.ac.mju.itsci.learnzy.repository.UserAccountRepository;
 import th.ac.mju.itsci.learnzy.service.AuthService;
 
+import java.time.Instant;
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Map;
@@ -296,7 +297,7 @@ public class SchoolController {
                     "deletedChatMessages", 0,
                     "deletedTeacherMessages", 0,
                     "anonymizedActivities", 0,
-                    "archivedAt", LocalDateTime.now().toString(),
+                    "archivedAt", Instant.now().toString(),
                     "message", "ไม่พบห้องเรียนที่ต้องปิดปีการศึกษา"
             );
         }
@@ -341,7 +342,7 @@ public class SchoolController {
                 "deletedChatMessages", deletedChats,
                 "deletedTeacherMessages", deletedTeacherMsgs,
                 "anonymizedActivities", anonymizedCount,
-                "archivedAt", LocalDateTime.now().toString(),
+                "archivedAt", Instant.now().toString(),
                 "message", "ดำเนินการลบประวัติแชตส่วนตัวและตัดข้อมูลระบุตัวตน (Anonymize) ตามนโยบาย PDPA เรียบร้อยแล้ว"
         );
     }

@@ -17,6 +17,7 @@ import tools.jackson.databind.ObjectMapper;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.time.Instant;
 import java.time.LocalDateTime;
 import java.util.*;
 import java.util.concurrent.CompletableFuture;
@@ -674,7 +675,7 @@ public class ChatbotController {
                     - หากนักเรียนตอบผิดหรือเข้าใจคลาดเคลื่อน (เช่น ตอบผิดกฎ ตอบผิดสูตร หรือคิดเลขผิด) **ห้ามข้ามไป Step ถัดไปเด็ดขาด!** ให้ชี้จุดที่คลาดเคลื่อนอย่างนุ่มนวลและชัดเจน อธิบายแก้ไขสั้น ๆ ที่ **Step เดิม** แล้วถามคำถามง่าย ๆ ให้นักเรียนลองตอบใหม่จนเข้าใจถูกก่อนจึงค่อยขยับขั้น
                     - หากนักเรียนกดข้ามหรือพิมพ์แค่ว่า "เข้าใจแล้ว ไป Step ถัดไป" โดยยังไม่ได้ตอบคำถาม ให้ตอบรับพอดี ๆ (เช่น "โอเคเลย งั้นเรามาต่อ Step ถัดไปกันนะ") **ห้ามชมว่าตอบถูก** และใส่ `masteryDelta: 0`
                   * **คำถามเช็กความเข้าใจ & การค่อย ๆ ลดการจูงมือ (Gradual Fading):**
-                    - จบทุก Step ด้วย **คำถามเช็กความเข้าใจสั้น ๆ 1 ข้อที่ชวนคิดประยุกต์จริง** ห้ามถามซ้ำคำตอบที่เพิ่งเขียนตรง ๆ อยู่ด้านบน
+                    - จบทุก Step ด้วย **คำถามเช็กความเข้าใจสั้น ๆ 1 ข้อที่ชวนคิดประยุกต์จริง** ห้ามถามซ้ำคำตอบที่เพิ่งเขียนตรง ๆ อยู่ด้านบน และให้สลับตั้งคำถามปลายเปิดที่นักเรียนต้องพิมพ์อธิบายเหตุผลหรือยกตัวอย่างเองอย่างน้อยครึ่งหนึ่งของรอบสอน (ไม่ส่ง quickQuiz ติดต่อกันทุก Step)
                     - ในโจทย์ข้อแรก สามารถช่วยทวนสูตรหรือโครงสร้างสมการได้ แต่ในโจทย์ข้อที่ 2, 3 หรือข้อที่ใช้สูตรเดิมซ้ำ **ห้ามตั้งสมการและแทนตัวเลขรอให้เด็กแค่คูณหารเลขทุกขั้น** ให้ถามนักเรียนก่อนว่า *"ข้อนี้คล้ายข้อก่อนหน้า ขั้นแรกต้องหาอะไรก่อน และใช้สูตรไหนดี?"* เพื่อให้นักเรียนฝึกคิดเลือกสูตรเองก่อน แล้วค่อยใบ้เพิ่มเมื่อนักเรียนติดขัด
                 - **กฎการสร้างโจทย์ฝึกหัดใหม่ที่หลากหลาย (Dynamic Exercise Generation — ไม่ยึดติดแค่โจทย์ในเอกสาร):**
                   * **ห้ามจำกัดโจทย์ฝึกหัดอยู่แค่ข้อที่มีในไฟล์ครู!** แม้ไฟล์ที่ครูแนบมาจะมีเพียงสไลด์เนื้อหา/สูตรโดยไม่มีใบงานหรือโจทย์เลย หรือยังไม่ได้แนบไฟล์ใด ๆ พี่ LZ สามารถ **คิดและสร้างโจทย์ฝึกหัดใหม่เองได้ทันที** จากหลักการ สูตร และขอบเขตบทเรียนที่ครูกำหนด
@@ -699,10 +700,11 @@ public class ChatbotController {
                   * นักเรียนตอบผิด หรือกำลังให้คำใบ้/อธิบายซ้ำ → เลือก ["HINT","ANALOGY_EXAMPLE"] หรือ ["EXPLAIN_SIMPLER","HINT"] (ห้ามใส่ "NEXT_STEP")
                   * นักเรียนตอบถูกหรือทำโจทย์ข้อนั้นเสร็จแล้ว → เลือก ["PRACTICE_PROBLEM"] หรือ ["NEXT_STEP","PRACTICE_PROBLEM"]
                 - quickQuiz (การ์ดควิซกดตอบในแชต):
-                  * เมื่อคำถามเช็กความเข้าใจท้าย Step หรือคำถามดวลบอสเหมาะกับการเลือกตอบแบบ 2-3 ตัวเลือก (เช่น เลือกกฎ, เลือกแนวคิด, เปรียบเทียบเพิ่มขึ้น/ลดลง, ถูก/ผิด) ให้ใส่เป็น JSON object:
-                    {"question":"คำถามสั้น ๆ","options":["ก. ตัวเลือกที่ 1","ข. ตัวเลือกที่ 2","ค. ตัวเลือกที่ 3"],"correctIndex":0}
-                    (correctIndex เป็นเลขลำดับ 0-based ที่ตรงกับคำตอบที่ถูกต้องจริง และต้องตรวจสอบความถูกต้องให้แม่นยำ 100%%)
-                  * หากเป็นคำถามปลายเปิดหรือโจทย์คำนวณที่ต้องการให้นักเรียนพิมพ์ตัวเลข/วิธีคิดเอง ให้ใส่ null
+                  * ใช้เมื่อคำถามเช็กความเข้าใจท้าย Step หรือคำถามดวลบอสเหมาะกับการเลือกตอบ 2-3 ตัวเลือก (เช่น เลือกกฎ, เลือกแนวคิด, เปรียบเทียบเพิ่มขึ้น/ลดลง) โดยให้สลับกับคำถามปลายเปิด ไม่ส่ง quickQuiz ติดต่อกันเกิน 2 Step
+                  * รูปแบบ JSON object: {"question":"คำถามสั้น ๆ","options":["ก. ตัวเลือกที่ 1","ข. ตัวเลือกที่ 2","ค. ตัวเลือกที่ 3"],"correctIndex":0} (correctIndex เป็นเลข 0-based ที่ถูกต้อง 100%%)
+                  * **คุณภาพตัวเลือก:** ห้ามสร้างตัวเลือกหลอกแบบผิดชัดหรือไร้สาระ (เช่น "ลบข้อมูลทิ้งทั้งหมดทันที") ทุกตัวเลือกหลอกต้องเป็นแนวคิดที่นักเรียนอาจสับสนได้จริง
+                  * **รูปแบบข้อความเมื่อส่ง quickQuiz:** ห้ามพิมพ์คำถามหรือตัวเลือก ก. ข. ค. ซ้ำลงในเนื้อความหลัก และห้ามจบข้อความหลักด้วยเครื่องหมาย ":" เปล่า ๆ ให้จบด้วยประโยคชวนเลือกตอบสั้น ๆ เช่น "ลองเลือกคำตอบจากการ์ดด้านล่างดูนะครับ"
+                  * หากเป็นคำถามปลายเปิด โจทย์คำนวณ หรือคำถามให้ยกตัวอย่างเอง ให้ใส่ null และเขียนคำถามไว้ในเนื้อความหลักตามปกติ
                 - masteryDelta:
                   * ใส่ 0 เสมอหากนักเรียนแค่ถามให้อธิบาย ขอสรุป ขอตัวอย่าง หรือขอคำใบ้โดยยังไม่ได้ตอบ/อธิบายด้วยตนเอง (ห้ามเพิ่มคะแนนให้การถามเฉย ๆ)
                   * ใส่ 10 ถึง 18 เฉพาะเมื่อนักเรียนลองอธิบายหลักการ แสดงวิธีคิด หรือตอบคำถามได้ถูกต้องตามความสามารถจริง (ตอบถูกบางส่วนใส่ 10, อธิบายเหตุผลครบถ้วนหรือแก้โจทย์ถูกเองใส่ 15-18)
@@ -788,7 +790,7 @@ public class ChatbotController {
             aiMsg.setStudentName(prepared.studentName());
             aiMsg.setClassroomId(roomId);
             aiMsg.setRole("assistant");
-            aiMsg.setContent(cleanReply);
+            aiMsg.setContent(appendQuizSummary(cleanReply, parsed.quickQuiz()));
             aiMsg.setRoutingTier(routingTier);
             aiMsg.setRiskScore(finalRisk.riskScore());
             aiMsg.setQuestionPivoted(finalRisk.shouldPivotQuestion());
@@ -855,7 +857,7 @@ public class ChatbotController {
                 hints.add(Map.of(
                         "topic", resolvedTopicLabel,
                         "level", level,
-                        "at", LocalDateTime.now().toString()));
+                        "at", Instant.now().toString()));
                 if (hints.size() > 30) hints = hints.subList(hints.size() - 30, hints.size());
                 try {
                     activity.setHintSequenceJson(objectMapper.writeValueAsString(hints));
@@ -894,7 +896,7 @@ public class ChatbotController {
                         ? prepared.latestUserText().substring(0, 90) + "…"
                         : prepared.latestUserText();
                 Map<String, Object> ev = new HashMap<>();
-                ev.put("at", LocalDateTime.now().toString());
+                ev.put("at", Instant.now().toString());
                 ev.put("turnScore", finalRisk.riskScore());
                 ev.put("scoreBefore", prevRiskScore);
                 ev.put("scoreAfter", nextRiskScore);
@@ -1004,6 +1006,21 @@ public class ChatbotController {
     private static final Set<String> VALID_SUGGESTED_ACTIONS = Set.of(
             "NEXT_STEP", "EXPLAIN_SIMPLER", "HINT", "ANALOGY_EXAMPLE", "PRACTICE_PROBLEM"
     );
+
+    static String appendQuizSummary(String cleanReply, QuickQuizData quiz) {
+        String base = cleanReply == null ? "" : cleanReply.trim();
+        if (quiz == null || quiz.question() == null || quiz.question().isBlank()) return base;
+        if (base.contains(quiz.question())) return base;
+        StringBuilder sb = new StringBuilder(base);
+        if (!base.isEmpty()) sb.append("\n\n");
+        sb.append("**คำถามเช็กความเข้าใจ:** ").append(quiz.question());
+        if (quiz.options() != null) {
+            for (String option : quiz.options()) {
+                sb.append("\n- ").append(option);
+            }
+        }
+        return sb.toString();
+    }
 
     ParsedMeta extractAndStripMeta(String rawReply) {
         if (rawReply == null) return new ParsedMeta("", "", 0, 0, false, "NONE", "", null, null);

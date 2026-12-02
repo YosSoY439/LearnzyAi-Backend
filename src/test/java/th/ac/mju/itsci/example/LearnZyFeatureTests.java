@@ -59,6 +59,9 @@ class LearnZyFeatureTests {
         private TeacherController teacherController;
 
         @Autowired
+        private tools.jackson.databind.ObjectMapper objectMapper;
+
+        @Autowired
         private TeacherStudentController teacherStudentController;
 
         @Autowired
@@ -1258,5 +1261,12 @@ class LearnZyFeatureTests {
                         schoolUserController.deleteStudent(adminBearer, student.id());
                         schoolUserController.deleteTeacher(adminBearer, teacher.id());
                 }
+        }
+
+        @Test
+        void localDateTimeSerializesWithUtcSuffixForClientTimezones() {
+                String json = objectMapper.writeValueAsString(
+                                Map.of("createdAt", java.time.LocalDateTime.of(2026, 12, 2, 18, 3, 32)));
+                assertEquals("{\"createdAt\":\"2026-12-02T18:03:32Z\"}", json);
         }
 }
