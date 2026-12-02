@@ -5,6 +5,7 @@ services:
     name: learnzy-backend
     runtime: docker
     dockerfilePath: ./Dockerfile
+    region: singapore
     plan: free
     healthCheckPath: /actuator/health
     autoDeploy: true
