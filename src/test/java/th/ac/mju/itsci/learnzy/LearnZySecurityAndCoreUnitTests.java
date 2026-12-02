@@ -1,0 +1,419 @@
+package th.ac.mju.itsci.learnzy;
+
+import org.apache.pdfbox.pdmodel.PDDocument;
+import org.apache.pdfbox.pdmodel.PDPage;
+import org.apache.pdfbox.pdmodel.PDPageContentStream;
+import org.apache.pdfbox.pdmodel.font.PDType1Font;
+import org.apache.pdfbox.pdmodel.font.Standard14Fonts;
+import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
+import org.springframework.http.HttpStatus;
+import org.springframework.mock.web.MockMultipartFile;
+import org.springframework.test.util.ReflectionTestUtils;
+import org.springframework.web.server.ResponseStatusException;
+import th.ac.mju.itsci.learnzy.controller.ChatbotController;
+import th.ac.mju.itsci.learnzy.controller.SchoolController;
+import th.ac.mju.itsci.learnzy.entity.Classroom;
+import th.ac.mju.itsci.learnzy.entity.CourseDocument;
+import th.ac.mju.itsci.learnzy.entity.CourseMaterial;
+import th.ac.mju.itsci.learnzy.entity.UserAccount;
+import th.ac.mju.itsci.learnzy.repository.AiPersonaRepository;
+import th.ac.mju.itsci.learnzy.repository.ClassroomRepository;
+import th.ac.mju.itsci.learnzy.repository.ClassroomStudentRepository;
+import th.ac.mju.itsci.learnzy.repository.CourseDocumentRepository;
+import th.ac.mju.itsci.learnzy.repository.CourseMaterialRepository;
+import th.ac.mju.itsci.learnzy.repository.FaqCacheEntryRepository;
+import th.ac.mju.itsci.learnzy.repository.StudentActivityRepository;
+import th.ac.mju.itsci.learnzy.repository.StudentGoalItemRepository;
+import th.ac.mju.itsci.learnzy.repository.StudentMaterialRequestRepository;
+import th.ac.mju.itsci.learnzy.repository.TutorChatMessageRepository;
+import th.ac.mju.itsci.learnzy.repository.UserAccountRepository;
+import th.ac.mju.itsci.learnzy.service.AuthService;
+import th.ac.mju.itsci.learnzy.service.BehaviorRiskService;
+import th.ac.mju.itsci.learnzy.service.GeminiService;
+import th.ac.mju.itsci.learnzy.service.MaterialIngestionService;
+import th.ac.mju.itsci.learnzy.service.MathTextSanitizer;
+import th.ac.mju.itsci.learnzy.service.RateLimitService;
+import tools.jackson.databind.ObjectMapper;
+
+import java.io.ByteArrayOutputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.*;
+
+class LearnZySecurityAndCoreUnitTests {
+
+    private final ObjectMapper objectMapper = new ObjectMapper();
+
+    // --- 1. AuthService ---
+
+    @Test
+    void authServiceRejectsPasswordlessAccountOnLogin() {
+        UserAccountRepository userRepo = mock(UserAccountRepository.class);
+        UserAccount student = new UserAccount();
+        student.setId(10L);
+        student.setUsername("stu_nopass");
+        student.setPasswordHash("");
+        student.setRole("STUDENT");
+        when(userRepo.findByUsername("stu_nopass")).thenReturn(Optional.of(student));
+
+        AuthService authService = new AuthService(userRepo, objectMapper);
+        ResponseStatusException ex = assertThrows(ResponseStatusException.class,
+                () -> authService.login("stu_nopass", "anything"));
+        assertEquals(HttpStatus.UNAUTHORIZED, ex.getStatusCode());
+    }
+
+    @Test
+    void authServiceRevokesOldTokenWhenPasswordUpdated() {
+        UserAccountRepository userRepo = mock(UserAccountRepository.class);
+        UserAccount teacher = new UserAccount();
+        teacher.setId(20L);
+        teacher.setUsername("teacher1");
+        teacher.setRole("TEACHER");
+        teacher.setDisplayName("ครูหนึ่ง");
+        teacher.setSchoolName("โรงเรียน ก");
+        when(userRepo.findByUsername("teacher1")).thenReturn(Optional.of(teacher));
+        when(userRepo.findById(20L)).thenReturn(Optional.of(teacher));
+        when(userRepo.save(any(UserAccount.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        AuthService authService = new AuthService(userRepo, objectMapper);
+        authService.updatePassword(teacher, "old-pass-123");
+        String oldToken = authService.login("teacher1", "old-pass-123").token();
+        assertTrue(authService.resolveUser("Bearer " + oldToken).isPresent());
+
+        authService.updatePassword(teacher, "new-pass-456");
+        assertTrue(authService.resolveUser("Bearer " + oldToken).isEmpty(), "Old token must be revoked after password change");
+        String newToken = authService.login("teacher1", "new-pass-456").token();
+        assertTrue(authService.resolveUser("Bearer " + newToken).isPresent());
+    }
+
+    @Test
+    void authServiceVerifyClassroomAccessEnforcesSchoolAndOwnerBoundaries() {
+        AuthService authService = new AuthService(mock(UserAccountRepository.class), objectMapper);
+
+        Classroom room = new Classroom();
+        room.setId(1L);
+        room.setOwnerTeacherId(100L);
+        room.setSchoolName("โรงเรียน ก");
+
+        UserAccount ownerTeacher = user(100L, "TEACHER", "โรงเรียน ก");
+        UserAccount otherTeacher = user(200L, "TEACHER", "โรงเรียน ก");
+        UserAccount sameSchoolAdmin = user(300L, "ADMIN", "โรงเรียน ก");
+        UserAccount otherSchoolAdmin = user(301L, "ADMIN", "โรงเรียน ข");
+        UserAccount student = user(400L, "STUDENT", "โรงเรียน ก");
+
+        assertDoesNotThrow(() -> authService.verifyClassroomAccess(ownerTeacher, room));
+        assertDoesNotThrow(() -> authService.verifyClassroomAccess(sameSchoolAdmin, room));
+
+        assertEquals(HttpStatus.FORBIDDEN,
+                assertThrows(ResponseStatusException.class, () -> authService.verifyClassroomAccess(otherTeacher, room)).getStatusCode());
+        assertEquals(HttpStatus.FORBIDDEN,
+                assertThrows(ResponseStatusException.class, () -> authService.verifyClassroomAccess(otherSchoolAdmin, room)).getStatusCode());
+        assertEquals(HttpStatus.FORBIDDEN,
+                assertThrows(ResponseStatusException.class, () -> authService.verifyClassroomAccess(student, room)).getStatusCode());
+
+        // Teacher must not access unowned classroom
+        Classroom unownedRoom = new Classroom();
+        unownedRoom.setId(2L);
+        unownedRoom.setOwnerTeacherId(null);
+        unownedRoom.setSchoolName("โรงเรียน ก");
+        assertEquals(HttpStatus.FORBIDDEN,
+                assertThrows(ResponseStatusException.class, () -> authService.verifyClassroomAccess(ownerTeacher, unownedRoom)).getStatusCode());
+    }
+
+    @Test
+    void authServiceRejectsSvgAvatarAndAcceptsPngAvatar() {
+        AuthService authService = new AuthService(mock(UserAccountRepository.class), objectMapper);
+
+        ResponseStatusException svgEx = assertThrows(ResponseStatusException.class,
+                () -> authService.validateAvatarData("data:image/svg+xml;base64,PHN2Zz48c2NyaXB0Lz48L3N2Zz4="));
+        assertEquals(HttpStatus.BAD_REQUEST, svgEx.getStatusCode());
+
+        String validPng = "data:image/png;base64,iVBORw0KGgo=";
+        assertEquals(validPng, authService.validateAvatarData(validPng));
+    }
+
+    // --- 2. MathTextSanitizer ---
+
+    @Test
+    void mathTextSanitizerPreservesCodeSetsCurrencyAndFormatsNestedMath() {
+        assertEquals("A = {1, 2, 3}", MathTextSanitizer.sanitize("A = {1, 2, 3}"));
+        assertEquals("ราคา $50 และ $100", MathTextSanitizer.sanitize("ราคา $50 และ $100"));
+        assertEquals("ตัวแปร user_id และ max_value", MathTextSanitizer.sanitize("ตัวแปร user_id และ max_value"));
+        assertEquals("ใช้ `{\"x\": $1, \"key_a\": 2}` ได้เลย",
+                MathTextSanitizer.sanitize("ใช้ `{\"x\": $1, \"key_a\": 2}` ได้เลย"));
+        assertEquals("√(2)/2", MathTextSanitizer.sanitize("\\frac{\\sqrt{2}}{2}"));
+        assertEquals("(a+b)/(c+d)", MathTextSanitizer.sanitize("\\frac{a+b}{c+d}"));
+        assertEquals("2¹⁰", MathTextSanitizer.sanitize("2^10"));
+        assertEquals("x⁻²", MathTextSanitizer.sanitize("x^-2"));
+        assertEquals("μₛ = 0.4", MathTextSanitizer.sanitize("mu_s = 0.4"));
+    }
+
+    // --- 3. MaterialIngestionService ---
+
+    @Test
+    void materialIngestionRejectsCorruptPdfBeforeUploadingToGemini() {
+        ClassroomRepository classroomRepo = mock(ClassroomRepository.class);
+        CourseMaterialRepository materialRepo = mock(CourseMaterialRepository.class);
+        CourseDocumentRepository docRepo = mock(CourseDocumentRepository.class);
+        StudentMaterialRequestRepository reqRepo = mock(StudentMaterialRequestRepository.class);
+        FaqCacheEntryRepository faqRepo = mock(FaqCacheEntryRepository.class);
+        GeminiService geminiService = mock(GeminiService.class);
+
+        Classroom room = new Classroom();
+        room.setId(5L);
+        when(classroomRepo.findById(5L)).thenReturn(Optional.of(room));
+
+        MaterialIngestionService service = new MaterialIngestionService(
+                classroomRepo, materialRepo, docRepo, reqRepo, faqRepo, geminiService, objectMapper);
+
+        MockMultipartFile corruptFile = new MockMultipartFile(
+                "file", "bad.pdf", "application/pdf", "%PDF-1.4\nnot-a-real-pdf-structure".getBytes(StandardCharsets.UTF_8));
+
+        ResponseStatusException ex = assertThrows(ResponseStatusException.class,
+                () -> service.uploadAndExtractPdf(5L, corruptFile));
+        assertEquals(HttpStatus.BAD_REQUEST, ex.getStatusCode());
+        verify(geminiService, never()).uploadPdfToGemini(any(), anyString());
+        verify(docRepo, never()).save(any());
+    }
+
+    @Test
+    void materialIngestionSavesValidPdfAndLinksChunksViaDocumentId() throws Exception {
+        ClassroomRepository classroomRepo = mock(ClassroomRepository.class);
+        CourseMaterialRepository materialRepo = mock(CourseMaterialRepository.class);
+        CourseDocumentRepository docRepo = mock(CourseDocumentRepository.class);
+        StudentMaterialRequestRepository reqRepo = mock(StudentMaterialRequestRepository.class);
+        FaqCacheEntryRepository faqRepo = mock(FaqCacheEntryRepository.class);
+        GeminiService geminiService = mock(GeminiService.class);
+
+        Classroom room = new Classroom();
+        room.setId(6L);
+        when(classroomRepo.findById(6L)).thenReturn(Optional.of(room));
+        when(docRepo.save(any(CourseDocument.class))).thenAnswer(inv -> {
+            CourseDocument d = inv.getArgument(0);
+            d.setId(77L);
+            return d;
+        });
+        when(geminiService.uploadPdfToGemini(any(), anyString())).thenReturn("");
+        when(geminiService.generateEmbedding(anyString())).thenReturn(List.of(0.1, 0.2));
+
+        byte[] pdfBytes;
+        try (PDDocument pdf = new PDDocument(); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            PDPage page = new PDPage();
+            pdf.addPage(page);
+            try (PDPageContentStream cs = new PDPageContentStream(pdf, page)) {
+                cs.beginText();
+                cs.setFont(new PDType1Font(Standard14Fonts.FontName.HELVETICA), 12);
+                cs.newLineAtOffset(50, 700);
+                cs.showText("Newton second law: F = m * a");
+                cs.endText();
+            }
+            pdf.save(out);
+            pdfBytes = out.toByteArray();
+        }
+
+        MaterialIngestionService service = new MaterialIngestionService(
+                classroomRepo, materialRepo, docRepo, reqRepo, faqRepo, geminiService, objectMapper);
+        MockMultipartFile validFile = new MockMultipartFile("file", "physics.pdf", "application/pdf", pdfBytes);
+
+        int chunks = service.uploadAndExtractPdf(6L, validFile);
+        assertEquals(1, chunks);
+        verify(geminiService, times(1)).uploadPdfToGemini(any(), anyString());
+        @SuppressWarnings("unchecked")
+        ArgumentCaptor<List<CourseMaterial>> matCaptor = ArgumentCaptor.forClass(List.class);
+        verify(materialRepo, times(1)).saveAll(matCaptor.capture());
+        assertEquals(1, matCaptor.getValue().size());
+        assertEquals(77L, matCaptor.getValue().get(0).getDocumentId());
+    }
+
+    // --- 4. RateLimitService ---
+
+    @Test
+    void rateLimitServiceEnforcesChatQuota() {
+        RateLimitService service = new RateLimitService();
+        String key = "unit-user-1";
+        for (int i = 0; i < 12; i++) {
+            assertDoesNotThrow(() -> service.checkChatQuota(key));
+        }
+        ResponseStatusException ex = assertThrows(ResponseStatusException.class, () -> service.checkChatQuota(key));
+        assertEquals(HttpStatus.TOO_MANY_REQUESTS, ex.getStatusCode());
+    }
+
+    // --- 5. BehaviorRiskService ---
+
+    @Test
+    void behaviorRiskDoesNotExemptCopiedParagraphStartingWithAnswerWordAndIgnoresMarkdownBold() {
+        BehaviorRiskService riskService = new BehaviorRiskService();
+
+        // Markdown bold alone should not trigger AI style risk
+        BehaviorRiskService.RiskAssessment boldEval = riskService.evaluateTurn(
+                "ผมลองแทนค่า **x = 5** ลงในสมการแรกแล้วได้ **y = 12** แบบนี้ถูกไหมครับช่วยตรวจให้หน่อย",
+                false, 40, 25, 0, 40);
+        assertEquals(0, boldEval.riskScore());
+
+        // Long copied text prefixed with "ตอบ" must NOT bypass peer plagiarism check
+        String copied = "ตอบ แรงเสียดทานสถิตสูงสุดคำนวณได้จากสัมประสิทธิ์ความเสียดทานคูณกับแรงปฏิกิริยาตั้งฉากซึ่งเท่ากับสี่สิบนิวตัน";
+        BehaviorRiskService.RiskAssessment base = riskService.evaluateTurn(copied, false, 30, 20, 0, 30);
+        BehaviorRiskService.RiskAssessment withPeer = riskService.evaluateWithPeerPatterns(base, copied, List.of(copied));
+        assertTrue(withPeer.riskScore() >= 72, "Copied long peer answer starting with 'ตอบ' must be flagged");
+        assertTrue(withPeer.shouldPivotQuestion());
+    }
+
+    // --- 6. ChatbotController ---
+
+    @Test
+    void chatbotExtractAndStripMetaHandlesBracketTextAndConfigHidesJoinCodeFromStudents() {
+        ClassroomRepository classroomRepo = mock(ClassroomRepository.class);
+        ClassroomStudentRepository enrollmentRepo = mock(ClassroomStudentRepository.class);
+        AuthService authService = mock(AuthService.class);
+
+        ChatbotController controller = new ChatbotController(
+                classroomRepo,
+                enrollmentRepo,
+                mock(CourseMaterialRepository.class),
+                mock(GeminiService.class),
+                mock(MaterialIngestionService.class),
+                mock(AiPersonaRepository.class),
+                mock(FaqCacheEntryRepository.class),
+                mock(TutorChatMessageRepository.class),
+                mock(StudentActivityRepository.class),
+                mock(StudentGoalItemRepository.class),
+                new BehaviorRiskService(),
+                new RateLimitService(),
+                authService,
+                objectMapper);
+
+        // Meta extraction preserves array brackets like [[1,2]] in body text
+        String raw = "เมทริกซ์คือ [[1, 2], [3, 4]] นะครับ\n[[LEARNZY_META:{\"topic\":\"matrices\",\"masteryDelta\":10,\"hintLevel\":0,\"selfSolved\":true,\"aiRiskFlag\":\"NONE\",\"aiRiskNote\":\"\"}]]";
+        Object parsed = ReflectionTestUtils.invokeMethod(controller, "extractAndStripMeta", raw);
+        assertNotNull(parsed);
+        assertEquals("เมทริกซ์คือ [[1, 2], [3, 4]] นะครับ", ReflectionTestUtils.invokeMethod(parsed, "cleanReply"));
+        assertEquals("matrices", ReflectionTestUtils.invokeMethod(parsed, "topic"));
+        assertEquals(Boolean.TRUE, ReflectionTestUtils.invokeMethod(parsed, "selfSolved"));
+
+        // /config hides joinCode for enrolled students and denies unenrolled students
+        Classroom room = new Classroom();
+        room.setId(99L);
+        room.setSubjectName("คณิตศาสตร์");
+        room.setSchoolName("โรงเรียน ก");
+        room.setOwnerTeacherId(10L);
+        room.setJoinCode("ABC123");
+        when(classroomRepo.findById(99L)).thenReturn(Optional.of(room));
+
+        UserAccount enrolledStudent = user(50L, "STUDENT", "โรงเรียน ก");
+        UserAccount outsiderStudent = user(51L, "STUDENT", "โรงเรียน ก");
+        UserAccount teacher = user(10L, "TEACHER", "โรงเรียน ก");
+
+        when(authService.requireUser("Bearer stu-in", "STUDENT", "TEACHER", "ADMIN")).thenReturn(enrolledStudent);
+        when(authService.requireUser("Bearer stu-out", "STUDENT", "TEACHER", "ADMIN")).thenReturn(outsiderStudent);
+        when(authService.requireUser("Bearer teacher", "STUDENT", "TEACHER", "ADMIN")).thenReturn(teacher);
+        when(authService.findTeacherDisplayNameByUserId(10L)).thenReturn("ครู ก");
+        when(authService.findAvatarByUserId(10L)).thenReturn("");
+        when(enrollmentRepo.existsByClassroomIdAndStudentId(99L, 50L)).thenReturn(true);
+        when(enrollmentRepo.existsByClassroomIdAndStudentId(99L, 51L)).thenReturn(false);
+
+        Map<String, Object> studentCfg = controller.getChatConfiguration("Bearer stu-in", 99L);
+        assertEquals("", studentCfg.get("joinCode"));
+
+        Map<String, Object> teacherCfg = controller.getChatConfiguration("Bearer teacher", 99L);
+        assertEquals("ABC123", teacherCfg.get("joinCode"));
+
+        ResponseStatusException denied = assertThrows(ResponseStatusException.class,
+                () -> controller.getChatConfiguration("Bearer stu-out", 99L));
+        assertEquals(HttpStatus.FORBIDDEN, denied.getStatusCode());
+    }
+
+    // --- 7. GeminiService ---
+
+    @Test
+    void geminiNeedsChatContinuationOnlyTriggersOnMaxTokens() {
+        GeminiService geminiService = new GeminiService(objectMapper);
+        assertEquals(Boolean.FALSE,
+                ReflectionTestUtils.invokeMethod(geminiService, "needsChatContinuation", "ค่า 2**3 เท่ากับ 8 ครับ", "STOP"));
+        assertEquals(Boolean.TRUE,
+                ReflectionTestUtils.invokeMethod(geminiService, "needsChatContinuation", "ขั้นตอนที่ 1 คือ...", "MAX_TOKENS"));
+        assertEquals(Boolean.FALSE,
+                ReflectionTestUtils.invokeMethod(geminiService, "needsChatContinuation", "", "MAX_TOKENS"));
+    }
+
+    // --- 8. SchoolController rename safety ---
+
+    @Test
+    void schoolControllerRenamingSchoolUpdatesCallerAndAllSchoolRoomsAtomically() {
+        ClassroomRepository classroomRepo = mock(ClassroomRepository.class);
+        FaqCacheEntryRepository faqRepo = mock(FaqCacheEntryRepository.class);
+        UserAccountRepository userRepo = mock(UserAccountRepository.class);
+        AuthService authService = mock(AuthService.class);
+
+        UserAccount admin = user(1L, "ADMIN", "โรงเรียนเดิม");
+        UserAccount teacher = user(2L, "TEACHER", "โรงเรียนเดิม");
+        Classroom room = new Classroom();
+        room.setId(10L);
+        room.setSubjectName("ฟิสิกส์");
+        room.setSchoolName("โรงเรียนเดิม");
+        room.setOwnerTeacherId(2L);
+
+        when(authService.requireUser("Bearer admin", "TEACHER", "ADMIN")).thenReturn(admin);
+        when(authService.validateAvatarData(any())).thenReturn("");
+        when(classroomRepo.findById(10L)).thenReturn(Optional.of(room));
+        when(classroomRepo.findBySchoolNameIgnoreCaseOrderByIdAsc("โรงเรียนเดิม")).thenReturn(List.of(room));
+        when(classroomRepo.save(any(Classroom.class))).thenAnswer(inv -> inv.getArgument(0));
+        when(userRepo.findById(2L)).thenReturn(Optional.of(teacher));
+        when(userRepo.findByRoleAndSchoolNameIgnoreCaseOrderByDisplayNameAsc("ADMIN", "โรงเรียนใหม่")).thenReturn(List.of());
+        when(userRepo.findBySchoolNameIgnoreCase("โรงเรียนเดิม")).thenReturn(List.of(admin, teacher));
+
+        SchoolController controller = new SchoolController(
+                classroomRepo,
+                faqRepo,
+                userRepo,
+                mock(TutorChatMessageRepository.class),
+                mock(th.ac.mju.itsci.learnzy.repository.TeacherMessageRepository.class),
+                mock(StudentActivityRepository.class),
+                mock(StudentGoalItemRepository.class),
+                mock(StudentMaterialRequestRepository.class),
+                authService);
+
+        SchoolController.SchoolConfig req = new SchoolController.SchoolConfig(
+                10L, "โรงเรียนใหม่", "ฟิสิกส์ ม.5", "ฟิสิกส์", "ม.5", "ม.5/1", "", "",
+                "User 2", "", "", "", "", "", "", "", 2, 2L);
+        SchoolController.SchoolConfig saved = controller.save("Bearer admin", 10L, req);
+
+        assertEquals("โรงเรียนใหม่", saved.schoolName());
+        assertEquals("โรงเรียนใหม่", admin.getSchoolName());
+        assertEquals("โรงเรียนใหม่", teacher.getSchoolName());
+        assertEquals("โรงเรียนใหม่", room.getSchoolName());
+    }
+
+    @Test
+    void authServiceRejectsBlankAdminPasswordInProdAndDuplicateStudentCode() {
+        UserAccountRepository userRepo = mock(UserAccountRepository.class);
+        org.springframework.mock.env.MockEnvironment prodEnv = new org.springframework.mock.env.MockEnvironment();
+        prodEnv.setActiveProfiles("prod");
+        AuthService prodAuth = new AuthService(userRepo, objectMapper, prodEnv);
+        ReflectionTestUtils.setField(prodAuth, "authSecret", "a-very-long-random-production-secret-key-2026");
+        ReflectionTestUtils.setField(prodAuth, "initialAdminPassword", "   ");
+        assertThrows(IllegalStateException.class, prodAuth::seedDefaults);
+
+        UserAccount s1 = user(11L, "STUDENT", "โรงเรียน ก");
+        UserAccount s2 = user(12L, "STUDENT", "โรงเรียน ข");
+        when(userRepo.findByRoleAndStudentCodeIgnoreCase("STUDENT", "67001")).thenReturn(List.of(s1, s2));
+        ResponseStatusException dupEx = assertThrows(ResponseStatusException.class,
+                () -> prodAuth.enterAsStudentByCode("67001"));
+        assertEquals(HttpStatus.CONFLICT, dupEx.getStatusCode());
+    }
+
+    private static UserAccount user(Long id, String role, String school) {
+        UserAccount u = new UserAccount();
+        u.setId(id);
+        u.setRole(role);
+        u.setSchoolName(school);
+        u.setDisplayName("User " + id);
+        return u;
+    }
+}

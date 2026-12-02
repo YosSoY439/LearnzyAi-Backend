@@ -1,0 +1,1644 @@
+package th.ac.mju.itsci.learnzy.controller;
+
+import jakarta.annotation.PreDestroy;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpStatus;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.web.bind.annotation.*;
+import org.springframework.web.server.ResponseStatusException;
+import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
+import th.ac.mju.itsci.learnzy.entity.*;
+import th.ac.mju.itsci.learnzy.repository.*;
+import th.ac.mju.itsci.learnzy.service.*;
+import tools.jackson.core.type.TypeReference;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.time.LocalDateTime;
+import java.util.*;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+@RestController
+@RequestMapping("/api/chat")
+public class ChatbotController {
+
+    private static final int MAX_HISTORY_MESSAGES = 20;
+    private static final int MAX_MESSAGE_LENGTH = 4_000;
+    private static final int MAX_REFERENCE_LENGTH = 12_000;
+    private static final int MAX_RELEVANT_MATERIALS = 6;
+    private static final int MAX_IMAGE_BASE64_LENGTH = 5_500_000; // ~4 MB binary
+    private static final double MIN_MATERIAL_RELEVANCE = 0.48;
+    private static final Pattern DATA_URL_PATTERN = Pattern.compile("^data:(image/(?:jpeg|jpg|png|webp));base64,([A-Za-z0-9+/=\\r\\n]+)$");
+    private static final int[] GOAL_STAGE_THRESHOLDS = {0, 50, 120, 220, 350};
+
+    private static final Pattern TOPIC_EXTRACT_PATTERN = Pattern.compile(
+            "(?:อยากเรียน|ขอเรียน|สอนเรื่อง|เรียนเรื่อง|อธิบายเรื่อง|อยากรู้เรื่อง|ช่วยสอน)\\s*(.{2,48})");
+    private static final Pattern TRIG_WORD_PATTERN = Pattern.compile("(?i)(?<![a-z])(?:sin|cos|tan)(?![a-z])");
+    private static final Pattern TOPIC_POLITE_TAIL = Pattern.compile(
+            "[\\s　]*(หน่อย|ด้วย|ให้หน่อย|ได้ไหม|ได้มั้ย|ค่ะ|ครับ|นะจ๊ะ|นะครับ|นะคะ)[.!?。！、]*$");
+    private static final Pattern TOPIC_PUNCT_TAIL = Pattern.compile("[.!?。！、]+$");
+    private static final Pattern TOPIC_NORM_PUNCT = Pattern.compile("[\\s　\\p{Punct}]+");
+    private static final Pattern TOPIC_NORM_THAI = Pattern.compile("[ๆฯ]");
+    private static final int MAX_CACHED_EMBEDDINGS = 2_000;
+
+    private final ClassroomRepository classroomRepository;
+    private final ClassroomStudentRepository classroomStudentRepository;
+    private final CourseMaterialRepository materialRepository;
+    private final GeminiService geminiService;
+    private final MaterialIngestionService materialIngestionService;
+    private final AiPersonaRepository personaRepository;
+    private final FaqCacheEntryRepository faqCacheRepository;
+    private final TutorChatMessageRepository chatMessageRepository;
+    private final StudentActivityRepository activityRepository;
+    private final StudentGoalItemRepository goalItemRepository;
+    private final BehaviorRiskService behaviorRiskService;
+    private final RateLimitService rateLimitService;
+    private final AuthService authService;
+    private final ObjectMapper objectMapper;
+    private final ExecutorService streamExecutor = Executors.newVirtualThreadPerTaskExecutor();
+    private final ConcurrentHashMap<Long, List<Double>> parsedEmbeddingCache = new ConcurrentHashMap<>();
+
+    @PreDestroy
+    void shutdownStreamExecutor() {
+        streamExecutor.shutdownNow();
+    }
+
+    public ChatbotController(
+            ClassroomRepository classroomRepository,
+            ClassroomStudentRepository classroomStudentRepository,
+            CourseMaterialRepository materialRepository,
+            GeminiService geminiService,
+            MaterialIngestionService materialIngestionService,
+            AiPersonaRepository personaRepository,
+            FaqCacheEntryRepository faqCacheRepository,
+            TutorChatMessageRepository chatMessageRepository,
+            StudentActivityRepository activityRepository,
+            StudentGoalItemRepository goalItemRepository,
+            BehaviorRiskService behaviorRiskService,
+            RateLimitService rateLimitService,
+            AuthService authService,
+            ObjectMapper objectMapper) {
+        this.classroomRepository = classroomRepository;
+        this.classroomStudentRepository = classroomStudentRepository;
+        this.materialRepository = materialRepository;
+        this.geminiService = geminiService;
+        this.materialIngestionService = materialIngestionService;
+        this.personaRepository = personaRepository;
+        this.faqCacheRepository = faqCacheRepository;
+        this.chatMessageRepository = chatMessageRepository;
+        this.activityRepository = activityRepository;
+        this.goalItemRepository = goalItemRepository;
+        this.behaviorRiskService = behaviorRiskService;
+        this.rateLimitService = rateLimitService;
+        this.authService = authService;
+        this.objectMapper = objectMapper;
+    }
+
+    @GetMapping("/config")
+    public Map<String, Object> getChatConfiguration(
+            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authHeader,
+            @RequestParam(name = "classroomId", required = false) Long classroomId) {
+        UserAccount user = authService.requireUser(authHeader, "STUDENT", "TEACHER", "ADMIN");
+        Classroom classroom = requireAuthorizedClassroom(user, classroomId);
+        Map<String, Object> config = new HashMap<>();
+        config.put("subjectName", classroom.getSubjectName());
+        config.put("schoolName", classroom.getSchoolName() == null ? "" : classroom.getSchoolName());
+        config.put("gradeLevel", classroom.getGradeLevel() == null ? "ม.5" : classroom.getGradeLevel());
+        config.put("roomName", classroom.getRoomName() == null ? "" : classroom.getRoomName());
+        config.put("schoolSubjects", classroom.getSchoolSubjects() == null ? "" : classroom.getSchoolSubjects());
+        String ownerDisplayName = classroom.getOwnerTeacherId() != null
+                ? authService.findTeacherDisplayNameByUserId(classroom.getOwnerTeacherId())
+                : "";
+        String resolvedTeacherName = ownerDisplayName != null && !ownerDisplayName.isBlank()
+                ? ownerDisplayName
+                : (classroom.getTeacherName() == null || classroom.getTeacherName().isBlank()
+                        ? "ครูประจำวิชา" : classroom.getTeacherName().trim());
+        config.put("teacherName", resolvedTeacherName);
+        config.put("teacherBio", "");
+        config.put("schoolScope", classroom.getSchoolScope() == null ? "" : classroom.getSchoolScope());
+        config.put("lessonScope", classroom.getLessonScope() == null ? "" : classroom.getLessonScope());
+        config.put("learningObjectives", classroom.getLearningObjectives() == null ? "" : classroom.getLearningObjectives());
+        String coreProblems = classroom.getCoreProblemSet() == null ? "" : classroom.getCoreProblemSet().trim();
+        config.put("coreProblemSet", coreProblems);
+        config.put("hasCoreProblemSet", !coreProblems.isBlank());
+        config.put("scaffoldingLevel", classroom.getScaffoldingLevel());
+        // Only expose joinCode to TEACHER/ADMIN so students cannot scrape room codes via API.
+        boolean isStaff = !"STUDENT".equalsIgnoreCase(user.getRole());
+        config.put("joinCode", isStaff && classroom.getJoinCode() != null ? classroom.getJoinCode() : "");
+        AiPersona active = activePersona(classroom);
+        config.put("teacherStyle", active == null ? "ครูชวนคิด" : active.getName());
+        config.put("teacherAvatarData", active == null || active.getAvatarData() == null ? "" : active.getAvatarData());
+        String ownerAvatar = classroom.getOwnerTeacherId() != null
+                ? authService.findAvatarByUserId(classroom.getOwnerTeacherId())
+                : "";
+        String fallbackAvatar = classroom.getTeacherAvatarData() == null ? "" : classroom.getTeacherAvatarData();
+        config.put("teacherPhotoData", ownerAvatar != null && !ownerAvatar.isBlank() ? ownerAvatar : fallbackAvatar);
+        return config;
+    }
+
+    // โหลดประวัติแชตและความคืบหน้าจากฐานข้อมูล (ใช้งานต่อเนื่องข้ามอุปกรณ์ได้)
+    @GetMapping("/history")
+    public Map<String, Object> getChatHistory(
+            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authHeader,
+            @RequestParam(name = "classroomId", required = false) Long classroomId) {
+        UserAccount user = authService.requireUser(authHeader, "STUDENT", "TEACHER", "ADMIN");
+        if ("STUDENT".equalsIgnoreCase(user.getRole())) {
+            if (classroomId == null || !classroomStudentRepository.existsByClassroomIdAndStudentId(classroomId, user.getId())) {
+                return Map.of("messages", List.of(), "progressByTopic", Map.of(), "activity", Map.of());
+            }
+        }
+        Classroom classroom = requireAuthorizedClassroom(user, classroomId);
+        Long roomId = classroom.getId();
+        List<TutorChatMessage> rows = new ArrayList<>(
+                chatMessageRepository.findTop60ByStudentIdAndClassroomIdOrderByCreatedAtDesc(user.getId(), roomId));
+        Collections.reverse(rows);
+        List<Map<String, Object>> messages = rows.stream().map(m -> {
+            Map<String, Object> item = new HashMap<>();
+            item.put("id", "db-" + m.getId());
+            item.put("role", m.getRole());
+            item.put("content", "assistant".equals(m.getRole()) ? MathTextSanitizer.sanitize(m.getContent()) : m.getContent());
+            item.put("hasImage", m.isHasImage());
+            item.put("createdAt", m.getCreatedAt());
+            if ("assistant".equals(m.getRole())) {
+                Map<String, Object> meta = new HashMap<>();
+                if (m.getRoutingTier() != null) meta.put("routingTier", m.getRoutingTier());
+                meta.put("riskScore", m.getRiskScore());
+                meta.put("questionPivoted", m.isQuestionPivoted());
+                item.put("meta", meta);
+            }
+            return item;
+        }).toList();
+
+        Map<String, Integer> serverProgress = Map.of();
+        Map<String, Object> activitySnapshot = new HashMap<>();
+        Optional<StudentActivity> actOpt = activityRepository.findFirstByStudentIdAndClassroomId(user.getId(), roomId);
+        if (actOpt.isPresent()) {
+            StudentActivity act = actOpt.get();
+            Map<String, Integer> raw = parseProgress(act.getProgressByTopicJson());
+            Map<String, Integer> consolidated = consolidateProgressByChapter(raw, classroom);
+            serverProgress = consolidated;
+            if (!consolidated.equals(raw)) {
+                try {
+                    act.setProgressByTopicJson(objectMapper.writeValueAsString(consolidated));
+                    activityRepository.save(act);
+                } catch (Exception ignored) { }
+            }
+            activitySnapshot.put("pasteCount", act.getPasteCount());
+            activitySnapshot.put("editCount", act.getEditCount());
+            activitySnapshot.put("deleteCount", act.getDeleteCount());
+            activitySnapshot.put("answerCount", act.getAnswerCount());
+            activitySnapshot.put("tabSwitchCount", act.getTabSwitchCount());
+            activitySnapshot.put("activeSeconds", act.getActiveSeconds());
+            activitySnapshot.put("hintRequestCount", act.getHintRequestCount());
+            activitySnapshot.put("cheatAlertCount", act.getCheatAlertCount());
+            activitySnapshot.put("selfSolvedCount", act.getSelfSolvedCount());
+            activitySnapshot.put("riskScore", act.getRiskScore());
+        }
+        return Map.of("messages", messages, "progressByTopic", serverProgress, "activity", activitySnapshot);
+    }
+
+    @DeleteMapping("/history")
+    @Transactional
+    public Map<String, Object> clearChatHistory(
+            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authHeader,
+            @RequestParam(name = "classroomId", required = false) Long classroomId,
+            @RequestParam(name = "resetProgress", defaultValue = "true") boolean resetProgress) {
+        UserAccount user = authService.requireUser(authHeader, "STUDENT", "TEACHER", "ADMIN");
+        if ("STUDENT".equalsIgnoreCase(user.getRole())) {
+            if (classroomId == null || !classroomStudentRepository.existsByClassroomIdAndStudentId(classroomId, user.getId())) {
+                return Map.of("cleared", false);
+            }
+        }
+        Classroom classroom = requireAuthorizedClassroom(user, classroomId);
+        chatMessageRepository.deleteByStudentIdAndClassroomId(user.getId(), classroom.getId());
+        if (resetProgress) {
+            activityRepository.findFirstByStudentIdAndClassroomId(user.getId(), classroom.getId())
+                    .ifPresent(act -> {
+                        act.setProgressByTopicJson("{}");
+                        activityRepository.save(act);
+                    });
+        }
+        return Map.of("cleared", true, "resetProgress", resetProgress);
+    }
+
+    @PostMapping
+    public Map<String, Object> chat(
+            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authHeader,
+            @RequestBody(required = false) ChatRequest request) {
+        UserAccount user = authService.requireUser(authHeader, "STUDENT", "TEACHER", "ADMIN");
+        PreparedChat prepared = prepareChat(user, request);
+
+        if (prepared.cachedFaqReply() != null) {
+            return finalizeAndPersistTurn(prepared, prepared.cachedFaqReply(), "FAQ_CACHE", false, true);
+        }
+
+        GeminiService.ChatGenerationResult generated = geminiService.askChatbotRouted(
+                prepared.systemPrompt(), prepared.contents(), prepared.latestUserText());
+        return finalizeAndPersistTurn(prepared, generated.reply(), generated.routingTier(), generated.contextCached(), false);
+    }
+
+    // สตรีมคำตอบทีละชิ้นแบบ Real-time SSE (Server-Sent Events)
+    @PostMapping("/stream")
+    public SseEmitter chatStream(
+            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authHeader,
+            @RequestBody(required = false) ChatRequest request) {
+        UserAccount user = authService.requireUser(authHeader, "STUDENT", "TEACHER", "ADMIN");
+        PreparedChat prepared = prepareChat(user, request);
+
+        SseEmitter emitter = new SseEmitter(120_000L);
+        AtomicBoolean closed = new AtomicBoolean(false);
+        Object emitterLock = new Object();
+        emitter.onCompletion(() -> closed.set(true));
+        emitter.onError(ex -> closed.set(true));
+        emitter.onTimeout(() -> {
+            if (closed.compareAndSet(false, true)) {
+                synchronized (emitterLock) {
+                    try {
+                        emitter.send(SseEmitter.event().name("error")
+                                .data(Map.of("message", "ผู้ช่วยสอนใช้เวลาตอบนานกว่าปกติ กรุณากดลองส่งอีกครั้ง")));
+                    } catch (Exception ignored) { }
+                    emitter.complete();
+                }
+            }
+        });
+        CompletableFuture.runAsync(() -> {
+            try {
+                if (closed.get()) return;
+                synchronized (emitterLock) {
+                    if (closed.get()) return;
+                    emitter.send(SseEmitter.event().comment("connected"));
+                }
+                if (prepared.cachedFaqReply() != null) {
+                    Map<String, Object> result = finalizeAndPersistTurn(
+                            prepared, prepared.cachedFaqReply(), "FAQ_CACHE", false, true);
+                    String cleanReply = String.valueOf(result.get("reply"));
+                    if (closed.compareAndSet(false, true)) {
+                        synchronized (emitterLock) {
+                            emitter.send(SseEmitter.event().name("chunk").data(Map.of("text", cleanReply)));
+                            emitter.send(SseEmitter.event().name("meta").data(result));
+                            emitter.send(SseEmitter.event().name("done").data("[DONE]"));
+                            emitter.complete();
+                        }
+                    }
+                    return;
+                }
+
+                StringBuilder streamBuffer = new StringBuilder();
+                int[] emittedLength = {0};
+
+                GeminiService.ChatGenerationResult generated = geminiService.streamChatbotRouted(
+                        prepared.systemPrompt(),
+                        prepared.contents(),
+                        prepared.latestUserText(),
+                        chunk -> {
+                            if (closed.get()) return;
+                            streamBuffer.append(chunk);
+                            String current = streamBuffer.toString();
+                            int metaIdx = current.indexOf("[[LEARNZY_META:");
+                            int safeEnd = metaIdx >= 0 ? metaIdx : Math.max(0, current.length() - 18);
+                            if (safeEnd > emittedLength[0]) {
+                                String delta = current.substring(emittedLength[0], safeEnd);
+                                emittedLength[0] = safeEnd;
+                                synchronized (emitterLock) {
+                                    if (closed.get()) return;
+                                    try {
+                                        emitter.send(SseEmitter.event().name("chunk").data(Map.of("text", delta)));
+                                    } catch (Exception ex) {
+                                        closed.set(true);
+                                    }
+                                }
+                            }
+                        });
+
+                if (closed.get()) return;
+                // Flush any remaining unsanitized tail before [[LEARNZY_META:; meta.reply carries final sanitized text.
+                String rawSoFar = streamBuffer.toString();
+                int metaIdx = rawSoFar.lastIndexOf("[[LEARNZY_META:");
+                int rawEnd = metaIdx >= 0 ? metaIdx : rawSoFar.length();
+                if (rawEnd > emittedLength[0] && !closed.get()) {
+                    String tail = rawSoFar.substring(emittedLength[0], rawEnd);
+                    emittedLength[0] = rawEnd;
+                    synchronized (emitterLock) {
+                        if (!closed.get()) {
+                            try {
+                                emitter.send(SseEmitter.event().name("chunk").data(Map.of("text", tail)));
+                            } catch (Exception ex) {
+                                closed.set(true);
+                            }
+                        }
+                    }
+                }
+                if (closed.get()) return;
+
+                Map<String, Object> result = finalizeAndPersistTurn(
+                        prepared, generated.reply(), generated.routingTier(), generated.contextCached(), false);
+                if (closed.compareAndSet(false, true)) {
+                    synchronized (emitterLock) {
+                        emitter.send(SseEmitter.event().name("meta").data(result));
+                        emitter.send(SseEmitter.event().name("done").data("[DONE]"));
+                        emitter.complete();
+                    }
+                }
+            } catch (Exception ex) {
+                System.err.println("Error in /api/chat/stream: " + ex.getClass().getSimpleName() + " - " + ex.getMessage());
+                if (closed.compareAndSet(false, true)) {
+                    synchronized (emitterLock) {
+                        try {
+                            String msg = ex instanceof ResponseStatusException rse && rse.getReason() != null
+                                    ? rse.getReason() : "เชื่อมต่อผู้ช่วยสอนไม่สำเร็จ กรุณาลองใหม่";
+                            emitter.send(SseEmitter.event().name("error").data(Map.of("message", msg)));
+                        } catch (Exception ignored) { }
+                        emitter.complete();
+                    }
+                }
+            }
+        }, streamExecutor);
+        return emitter;
+    }
+
+    private PreparedChat prepareChat(UserAccount user, ChatRequest request) {
+        if (request == null || request.messages() == null || request.messages().isEmpty()) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "กรุณาพิมพ์ข้อความหรือแนบรูปโจทย์ก่อนส่ง");
+        }
+        if (request.messages().size() > MAX_HISTORY_MESSAGES) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "ประวัติแชตยาวเกินไป กรุณาเริ่มหัวข้อใหม่");
+        }
+        ChatTurn lastTurn = request.messages().getLast();
+        if (lastTurn == null || !"user".equals(lastTurn.role())) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "ข้อความล่าสุดต้องเป็นข้อความจากผู้ใช้");
+        }
+
+        // ตรวจสอบ Rate Limit ต่อผู้เรียน (ป้องกันกดส่งรัว/โควตาเต็มทั้งห้อง)
+        String rateKey = user != null ? "u-" + user.getId() : "guest-" + request.studentName();
+        rateLimitService.checkChatQuota(rateKey);
+
+        ImageAttachment imageAttachment = parseImageAttachment(request.imageBase64());
+        boolean hasImage = imageAttachment != null;
+        String latestUserText = lastTurn.content() == null ? "" : lastTurn.content().trim();
+        if (latestUserText.isBlank() && hasImage) {
+            latestUserText = "ช่วยดูโจทย์ในรูปภาพนี้และชวนคิดทีละขั้นตอนหน่อยครับ";
+        }
+        if (latestUserText.isBlank() || latestUserText.length() > MAX_MESSAGE_LENGTH) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "รูปแบบข้อความแชตไม่ถูกต้อง");
+        }
+
+        Classroom classroom = requireAuthorizedClassroom(user, request.classroomId());
+        String subject = classroom == null ? "คณิตศาสตร์" : classroom.getSubjectName();
+        int scaffoldingLevel = classroom == null ? 2 : Math.max(1, Math.min(3, classroom.getScaffoldingLevel()));
+        String teacherStyle = classroom == null || classroom.getPersonaTone() == null
+                ? "เป็นกันเอง ชวนคิด และอธิบายทีละขั้น"
+                : classroom.getPersonaTone();
+        AiPersona activePersona = activePersona(classroom);
+        String personaKey = activePersona == null
+                ? "default"
+                : (activePersona.getPresetKey() != null ? activePersona.getPresetKey() : "persona-" + activePersona.getId());
+        if (activePersona != null) {
+            teacherStyle = "สไตล์การสอน: " + activePersona.getName() + "\n" + activePersona.getInstructions();
+        }
+
+        List<CourseMaterial> availableMaterials = getReferenceMaterials(classroom);
+        List<String> teacherMaterialChunks = availableMaterials.stream()
+                .map(CourseMaterial::getContentChunk)
+                .filter(Objects::nonNull)
+                .toList();
+
+        List<String> recentPeerMessages = List.of();
+        List<String> recentOwnMessages = List.of();
+        if (classroom != null && user != null) {
+            List<TutorChatMessage> recentRoomMsgs = chatMessageRepository
+                    .findTop120ByClassroomIdAndRoleAndCreatedAtAfterOrderByCreatedAtDesc(
+                            classroom.getId(), "user", LocalDateTime.now().minusHours(24));
+            recentPeerMessages = recentRoomMsgs.stream()
+                    .filter(m -> m.getStudentId() == null || !m.getStudentId().equals(user.getId()))
+                    .map(TutorChatMessage::getContent)
+                    .filter(Objects::nonNull)
+                    .toList();
+            recentOwnMessages = recentRoomMsgs.stream()
+                    .filter(m -> user.getId().equals(m.getStudentId()))
+                    .map(TutorChatMessage::getContent)
+                    .filter(Objects::nonNull)
+                    .limit(10)
+                    .toList();
+        }
+
+        int turnTabSwitches = request.turnTabSwitchCount() == null ? 0 : Math.max(0, request.turnTabSwitchCount());
+        int turnAwaySeconds = request.turnAwaySeconds() == null ? 0 : Math.max(0, request.turnAwaySeconds());
+        int pastedChars = request.pastedCharsThisTurn() == null
+                ? (Boolean.TRUE.equals(request.pastedThisTurn()) ? -1 : 0)
+                : Math.max(0, request.pastedCharsThisTurn());
+
+        BehaviorRiskService.RiskAssessment risk = behaviorRiskService.evaluateTurn(
+                new BehaviorRiskService.TurnTelemetry(
+                        latestUserText,
+                        Boolean.TRUE.equals(request.pastedThisTurn()),
+                        pastedChars,
+                        request.turnEditCount() == null ? -1 : request.turnEditCount(),
+                        request.turnDurationSeconds() == null ? 0 : request.turnDurationSeconds(),
+                        turnTabSwitches,
+                        turnAwaySeconds,
+                        request.cumulativePasteCount() == null ? 0 : request.cumulativePasteCount(),
+                        request.cumulativeEditCount() == null ? 0 : request.cumulativeEditCount(),
+                        teacherMaterialChunks,
+                        recentOwnMessages));
+
+        // ตรวจจับการตอบซ้ำแพทเทิร์นเดียวกับเพื่อนในห้องเรียนเดียวกัน (ยกเว้นโจทย์จากเอกสารครู)
+        if (!recentPeerMessages.isEmpty()) {
+            risk = behaviorRiskService.evaluateWithPeerPatterns(risk, latestUserText, recentPeerMessages, teacherMaterialChunks);
+        }
+
+        // Derive student identity and interests from authenticated UserAccount to prevent spoofing and prompt injection.
+        String studentName = user.getDisplayName() != null && !user.getDisplayName().isBlank()
+                ? user.getDisplayName().trim() : "นักเรียน";
+        if (studentName.length() > 120) studentName = studentName.substring(0, 120);
+
+        String gradeLevel = classroom.getGradeLevel() == null ? "ไม่ระบุ" : classroom.getGradeLevel();
+        String studentGrade = user.getGradeLevel() != null && !user.getGradeLevel().isBlank()
+                ? user.getGradeLevel().trim() : gradeLevel;
+        if (studentGrade.length() > 40) studentGrade = studentGrade.substring(0, 40);
+
+        String studentInterests = user.getInterests() != null ? user.getInterests().trim() : "";
+        if (studentInterests.length() > 240) studentInterests = studentInterests.substring(0, 240);
+
+        // PDPA Section 5.2 (Zero-PII Pseudonymization): ไม่ส่งชื่อจริงหรือรหัสนักเรียนไปยัง AI ภายนอก
+        String studentPseudoId = buildPseudonymizedStudentRef(user, studentName);
+
+        String learningMode = request.learningMode() == null ? "NORMAL" : request.learningMode().trim().toUpperCase();
+        if (!Set.of("NORMAL", "STORY", "BOSS").contains(learningMode)) {
+            learningMode = "NORMAL";
+        }
+        int bossRound = request.bossRound() == null ? 0 : Math.max(0, Math.min(3, request.bossRound()));
+        int comboStreak = request.comboStreak() == null ? 0 : Math.max(0, Math.min(20, request.comboStreak()));
+
+        boolean faqEligible = classroom != null
+                && !hasImage
+                && studentInterests.isBlank()
+                && "NORMAL".equals(learningMode)
+                && request.messages().size() == 1
+                && !risk.shouldPivotQuestion()
+                && isConceptualFaqCandidate(latestUserText);
+        String faqHash = faqEligible ? digest("v5-gamified-step:" + normalizeFaqQuestion(latestUserText)) : null;
+        String cachedFaqReply = null;
+        if (faqEligible) {
+            Optional<FaqCacheEntry> cachedFaq = faqCacheRepository
+                    .findFirstByClassroomIdAndPersonaKeyAndQuestionHash(classroom.getId(), personaKey, faqHash);
+            if (cachedFaq.isPresent() && cachedFaq.get().getExpiresAt().isAfter(LocalDateTime.now())) {
+                FaqCacheEntry entry = cachedFaq.get();
+                entry.setHitCount(entry.getHitCount() + 1);
+                faqCacheRepository.save(entry);
+                geminiService.recordFaqHit();
+                cachedFaqReply = entry.getReplyText();
+            }
+        }
+
+        List<CourseMaterial> referenceMaterials = findRelevantMaterials(availableMaterials, latestUserText);
+        if (classroom != null && !availableMaterials.isEmpty()) {
+            // ต่ออายุ Gemini File URI ให้เอกสาร/สไลด์ที่ครูอัปโหลดไว้ในห้องนี้เสมอ
+            List<CourseMaterial> materialsToRefresh = referenceMaterials.isEmpty() ? availableMaterials : referenceMaterials;
+            materialIngestionService.refreshExpiredGeminiFileUris(classroom.getId(), materialsToRefresh);
+        }
+        String referenceContext = buildReferenceContext(referenceMaterials, availableMaterials);
+        List<CourseMaterial> uriCandidates = referenceMaterials.isEmpty() ? availableMaterials : referenceMaterials;
+        List<String> activeFileUris = uriCandidates.stream()
+                .filter(material -> material.getGeminiFileUri() != null && !material.getGeminiFileUri().isBlank())
+                .filter(material -> material.getFileUploadedAt() == null
+                        || material.getFileUploadedAt().isAfter(LocalDateTime.now().minusHours(47)))
+                .map(CourseMaterial::getGeminiFileUri)
+                .distinct()
+                .limit(3)
+                .toList();
+        if (activeFileUris.isEmpty() && !availableMaterials.isEmpty()) {
+            activeFileUris = availableMaterials.stream()
+                    .filter(material -> material.getGeminiFileUri() != null && !material.getGeminiFileUri().isBlank())
+                    .filter(material -> material.getFileUploadedAt() == null
+                            || material.getFileUploadedAt().isAfter(LocalDateTime.now().minusHours(47)))
+                    .map(CourseMaterial::getGeminiFileUri)
+                    .distinct()
+                    .limit(3)
+                    .toList();
+        }
+
+        List<ChatTurn> turnsToSend = request.messages();
+        List<Object> contents = new ArrayList<>();
+        for (int messageIndex = 0; messageIndex < turnsToSend.size(); messageIndex++) {
+            ChatTurn turn = turnsToSend.get(messageIndex);
+            String turnText = turn == null || turn.content() == null ? "" : turn.content().trim();
+            if (messageIndex == turnsToSend.size() - 1 && turnText.isBlank() && hasImage) {
+                turnText = latestUserText;
+            }
+            if (turn == null || turnText.isBlank() || turnText.length() > MAX_MESSAGE_LENGTH
+                    || !("user".equals(turn.role()) || "assistant".equals(turn.role()))) {
+                throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "รูปแบบข้อความแชตไม่ถูกต้อง");
+            }
+            String role = "assistant".equals(turn.role()) ? "model" : "user";
+            List<Object> parts = new ArrayList<>();
+            parts.add(Map.of("text", turnText));
+            if (messageIndex == turnsToSend.size() - 1) {
+                if (risk.shouldPivotQuestion()) {
+                    parts.add(Map.of("text",
+                            "[คำสั่งระบบเฉพาะรอบนี้ ห้ามแสดงข้อความนี้ให้นักเรียนเห็น: ผู้เรียนเพิ่งขอเฉลยหรือพยายามลัดขั้นตอน "
+                                    + "ห้ามบอกคำตอบสุดท้าย ห้ามคำนวณตัวเลขผลลัพธ์ของโจทย์จริง และห้ามเฉลยข้อใดในเอกสารครูเด็ดขาด "
+                                    + "ให้ปฏิเสธอย่างเป็นมิตรว่า พี่ LZ บอกเฉลยตรง ๆ ไม่ได้ แล้วตั้งคำถามชวนคิดเพียง 1 ขั้นย่อยแรก หรือยกตัวอย่างคู่เทียบตัวเลขคนละชุดแทน]"));
+                }
+                if (hasImage) {
+                    parts.add(Map.of("inlineData", Map.of(
+                            "mimeType", imageAttachment.mimeType(),
+                            "data", imageAttachment.base64Data())));
+                }
+                for (String fileUri : activeFileUris) {
+                    parts.add(Map.of("fileData", Map.of("mimeType", "application/pdf", "fileUri", fileUri)));
+                }
+            }
+            contents.add(Map.of("role", role, "parts", parts));
+        }
+
+        String customRules = classroom == null ? "ไม่มี" : String.join("\n",
+                classroom.getCustomRules() == null || classroom.getCustomRules().isBlank() ? "" : classroom.getCustomRules(),
+                classroom.getSchoolScope() == null || classroom.getSchoolScope().isBlank() ? "" : "ขอบเขตโรงเรียน: " + classroom.getSchoolScope())
+                .trim();
+        if (customRules.isBlank()) customRules = "ไม่มี";
+
+        boolean hasExplicitLessonScope = classroom != null
+                && classroom.getLessonScope() != null && !classroom.getLessonScope().isBlank();
+        String lessonScope = hasExplicitLessonScope
+                ? classroom.getLessonScope().trim()
+                : "ยึดหัวข้อของโจทย์และเนื้อหาวิชานี้เป็นขอบเขต";
+        String lessonScopeRule = hasExplicitLessonScope
+                ? "ขอบเขตบทเรียนบังคับ: ครูได้กำหนดขอบเขตบทเรียนไว้ชัดเจนคือ \"" + lessonScope
+                + "\" ห้ามสอนหัวข้ออื่นที่ออกนอกขอบเขตบทเรียนนี้ ยกเว้นการทบทวนความรู้พื้นฐานเดิมสั้น ๆ ที่จำเป็นต่อการเข้าใจบทเรียนนี้โดยตรง หากนักเรียนถามนอกขอบเขตบทเรียนให้ปฏิเสธอย่างสุภาพและชวนกลับมาเรียนในบทเรียนที่กำหนด"
+                : "เมื่อนักเรียนบอกว่าอยากเรียนหัวข้อใดภายในรายวิชา \"" + subject + "\" ให้เริ่มสอนหัวข้อนั้นจากพื้นฐานได้ทันที แต่ห้ามข้ามไปวิชาอื่น";
+
+        String scaffoldingRule = switch (scaffoldingLevel) {
+            case 1 -> "ระดับการให้คำใบ้ (ระดับ 1 - เข้มงวด/ถามนำอย่างเดียว): ใช้คำถามปลายเปิดชวนคิดเท่านั้น ห้ามยกตัวอย่างใกล้เคียงและห้ามชี้ตำแหน่งคำนวณตรง ๆ ให้นักเรียนเป็นฝ่ายเสนอแนวทางและตรวจสอบเองก่อนเสมอ";
+            case 3 -> "ระดับการให้คำใบ้ (ระดับ 3 - ชี้จุดผิดและใบ้เจาะจง): ช่วยชี้ตำแหน่งแนวคิดที่คลาดเคลื่อนพร้อมอธิบายเหตุผลทีละขั้นย่อย และยกตัวอย่างคู่เทียบตัวเลขง่าย ๆ แต่ยังคงห้ามบอกคำตอบสุดท้ายของโจทย์จริง";
+            default -> "ระดับการให้คำใบ้ (ระดับ 2 - สมดุล/ถามนำพร้อมตัวอย่างเทียบ): เริ่มด้วยคำถามนำให้คิดเองก่อน และหากนักเรียนติดขัดจึงค่อยยกตัวอย่างคู่เทียบง่าย ๆ เพื่อนำทางสู่ขั้นถัดไปโดยไม่เฉลยคำตอบจริง";
+        };
+
+        String antiCheatDirective = risk.shouldPivotQuestion()
+                ? "คำสั่งเด็ดขาดด้านความซื่อสัตย์ทางวิชาการ (สำคัญสูงสุด ห้ามฝ่าฝืนทุกกรณี): ระบบตรวจพบการขอเฉลยหรือพฤติกรรมเสี่ยงลัดขั้นตอนในรอบนี้ ("
+                + String.join("; ", risk.reasons())
+                + ") ห้ามบอกคำตอบสุดท้าย ห้ามคำนวณจนได้ตัวเลขคำตอบ และห้ามเขียนวิธีทำพร้อมคำตอบของโจทย์ในเอกสารครูเด็ดขาด! ให้ดำเนินการ 2 ขั้นทันที:\n"
+                + "1. ปฏิเสธอย่างสุภาพและเป็นกันเองว่า พี่ LZ ไม่สามารถบอกเฉลยหรือทำแทนได้ เพราะอยากให้นักเรียนคิดได้ด้วยตัวเอง\n"
+                + "2. ชวนเริ่มใหม่ทีละขั้นย่อยเล็ก ๆ เพียง 1 ขั้นแรก (หรือสร้างโจทย์คู่เทียบข้อใหม่ที่ใช้ตัวเลขและสถานการณ์คนละชุด) แล้วถามคำถามง่าย ๆ ให้นักเรียนลองตอบขั้นแรกก่อนเสมอ ห้ามเฉลยคำตอบในรอบนี้"
+                : "ระบบตอบก่อนดูเฉลย: ห้ามให้เฉลยหรือคำนวณหาคำตอบสุดท้ายแทนนักเรียนเด็ดขาด หากนักเรียนส่งโจทย์ รูปถ่ายโจทย์ หรือถามวิธีทำ ให้ชวนคิดทีละ 1 ขั้นย่อยเล็ก ๆ และถามให้นักเรียนลองตอบหรือแสดงแนวคิดของตัวเองก่อนเสมอ";
+
+        String imageDirective = hasImage
+                ? "นักเรียนแนบรูปภาพโจทย์/สมุดมาด้วย: อ่านสมการ ตัวเลข หรือแผนภาพจากรูปให้ถูกต้อง หากภาพไม่ชัดให้บอกตามตรง ห้ามเฉลยคำตอบสุดท้ายจากรูป ให้ชวนนักเรียนเริ่มสังเกตและคิดทีละขั้น"
+                : "";
+
+        String modeDirective = switch (learningMode) {
+            case "STORY" -> "โหมดภารกิจเรื่องเล่า (STORY MISSION): ให้นำเสนอเนื้อหาและโจทย์ในรูปภารกิจจำลองสถานการณ์ที่สนุกและเข้ากับวิชา \""
+                    + subject + "\" (เช่น ภารกิจวิศวกรอวกาศ, ภารกิจไขรหัสห้องแล็บ, ภารกิจนักสืบ) โดยคงความถูกต้องของสูตร เนื้อหาเอกสารครู และการสอนทีละ 1 Step ครบถ้วน 100%";
+            case "BOSS" -> "โหมดท้าดวลบอสประจำบท (BOSS BATTLE — รอบที่ " + (bossRound > 0 ? bossRound : 1) + "/3): "
+                    + "คิดสร้างโจทย์ท้าทายใหม่เอง 1 ข้อจากหลักการ/สูตรในเนื้อหาหรือขอบเขตบทเรียนนี้ (แม้ไฟล์ครูจะไม่มีโจทย์หรือใบงานก็ให้คิดโจทย์ใหม่เองได้เลย ห้ามซ้ำโจทย์เดิม) "
+                    + "โดยไล่ระดับความยากตามรอบ (รอบ 1: พื้นฐาน, รอบ 2: ประยุกต์, รอบ 3: ท้าทายวิเคราะห์) "
+                    + "ขึ้นต้นด้วย `Step " + (bossRound > 0 ? bossRound : 1) + " (ดวลบอสข้อที่ " + (bossRound > 0 ? bossRound : 1) + "/3):` "
+                    + "หากนักเรียนตอบถูกให้ชื่นชมอย่างตื่นเต้น ใส่ selfSolved=true และ masteryDelta=15 พร้อมเปิดโจทย์บอสข้อถัดไป (หรือประกาศชัยชนะเมื่อครบข้อ 3) "
+                    + "หากตอบผิดห้ามเฉลยคำตอบ ให้ใบ้สั้น ๆ 1 ประโยคแล้วให้นักเรียนลองตีบอสข้อเดิมใหม่อีกครั้ง (ใส่ selfSolved=false)";
+            default -> "";
+        };
+
+        String learningObjectives = classroom == null || classroom.getLearningObjectives() == null
+                ? "" : classroom.getLearningObjectives().trim();
+        String curriculumReference = classroom == null || classroom.getCurriculumReference() == null
+                ? "" : classroom.getCurriculumReference().trim();
+        String coreProblemSet = classroom == null || classroom.getCoreProblemSet() == null
+                ? "" : classroom.getCoreProblemSet().trim();
+        int understandingProgress = Math.max(0, Math.min(100, request.understandingProgress()));
+
+        String interestDirective = studentInterests.isBlank()
+                ? "ยังไม่ได้ระบุความสนใจส่วนตัวของผู้เรียน (สามารถยกตัวอย่างสถานการณ์ใกล้ตัวในชีวิตประจำวันได้หลากหลาย)"
+                : "ความสนใจส่วนตัวของผู้เรียน: \"" + studentInterests + "\" — เมื่อสร้างโจทย์ฝึกหัด ยกตัวอย่างประกอบ หรือแปลงบริบทของโจทย์กลางจากครู ให้ปรับเรื่องราวและฉากหลังให้เข้ากับความสนใจ \""
+                        + studentInterests + "\" อย่างเป็นธรรมชาติ โดยยังคงสูตร หลักการ ระดับความยาก และจุดประสงค์การเรียนรู้เดิมครบถ้วน 100%";
+
+        String coreProblemDirective = coreProblemSet.isBlank()
+                ? ""
+                : "=== โจทย์กลางประจำบทที่ครูกำหนด (Core Lesson Exercises — ตอบก่อนดูเฉลย + แปลงบริบทตามความสนใจ) ===\n"
+                        + coreProblemSet + "\n"
+                        + "คำสั่งสำหรับโจทย์กลางของครู: เมื่อนักเรียนขอทำ \"โจทย์กลางประจำบทของครู\" ให้เลือกทีละ 1 ข้อจากชุดด้านบน "
+                        + "แล้วแปลงเรื่องราว/บริบทของโจทย์ให้ตรงกับความสนใจของผู้เรียน (โดยคงตัวเลขหลัก สูตร ระดับความยาก และจุดประสงค์การเรียนรู้เดิมไว้เป๊ะ) "
+                        + "จากนั้นบังคับใช้ระบบตอบก่อนดูเฉลย (Answer-First) ถามชวนคิดทีละ 1 Step ห้ามบอกคำตอบสุดท้ายเด็ดขาด";
+
+        List<String> canonicalChapters = extractCanonicalChapters(classroom);
+        String chapterDirective = canonicalChapters.isEmpty()
+                ? "- topic: ใส่ชื่อ **บทเรียนหลักระดับบทใหญ่** เพียงชื่อเดียว (เช่น \"การเคลื่อนที่และแรง\", \"งานและพลังงาน\", \"ตรีโกณมิติ\", \"ลำดับและอนุกรม\") ห้ามแตกเป็นหัวข้อย่อยละเอียด เช่น ห้ามแยกเป็น \"แรงเสียดทานสถิต\" หรือ \"แรงเสียดทานและการคำนวณ\" ให้รวมอยู่ในบท \"การเคลื่อนที่และแรง\" บทเดียว"
+                : "- topic: **ต้องเลือกให้ตรงเป๊ะ 1 ชื่อ** จากรายชื่อบทเรียนหลักของวิชานี้เท่านั้น ห้ามตั้งชื่อหัวข้อย่อยใหม่เองเด็ดขาด: "
+                        + String.join(" | ", canonicalChapters);
+
+        String ownerTeacherDisplay = classroom != null && classroom.getOwnerTeacherId() != null
+                ? authService.findTeacherDisplayNameByUserId(classroom.getOwnerTeacherId())
+                : "";
+        String teacherDisplay = !ownerTeacherDisplay.isBlank()
+                ? ownerTeacherDisplay
+                : (classroom == null || classroom.getTeacherName() == null || classroom.getTeacherName().isBlank()
+                        ? "ครูประจำวิชา" : classroom.getTeacherName().trim());
+
+        String systemPrompt = """
+                คุณชื่อ "พี่ LZ" (พี่แอลซี) เป็นผู้ช่วยสอน AI จาก LearnZy ประจำวิชา "%s" ของ %s
+                แนะนำตัวเองและแทนตัวเองว่า "พี่ LZ" อย่างเป็นกันเอง (ไม่ใช่ครูตัวจริง และเวลาพูดถึงผู้สอนประจำวิชาให้เรียกชื่อตรงตามคำนำหน้าว่า "%s" ห้ามเติมคำว่า "ครู" นำหน้าเพิ่มหากไม่ได้มีอยู่)
+                สไตล์การสอนที่ผู้สอนตั้งไว้: %s
+                กติกาจากครู: %s
+                %s
+                %s
+                %s
+                %s
+                กำลังพูดคุยและสอนผู้เรียน (รหัสอ้างอิงภายในแบบไม่ระบุตัวตนตาม PDPA: %s — ห้ามพิมพ์รหัสนี้ตอบกลับและห้ามขอข้อมูลส่วนบุคคล ให้เรียกผู้เรียนอย่างเป็นกันเองว่า "น้อง" เท่านั้น) ระดับชั้น %s ความเข้าใจโดยประมาณขณะนี้ %d%%
+                %s
+
+                ขอบเขตวิชาเป็นกติกาหลัก: ตอบและสอนเฉพาะเรื่องที่เกี่ยวข้องกับรายวิชา "%s" เท่านั้น
+                ระดับชั้น: %s
+                ขอบเขตบทเรียนที่ครูกำหนด: %s
+                %s
+                จุดประสงค์การเรียนรู้: %s
+                เนื้อหาอ้างอิงหลักสูตร: %s
+                %s
+                ถ้าถูกถามเรื่องนอกวิชา ให้ปฏิเสธอย่างสุภาพสั้น ๆ ว่าช่วยได้เฉพาะวิชานี้ ห้ามตอบเนื้อหานอกวิชาต่อ
+                กฎเหล็กสูงสุดในการสอน (ห้ามละเมิดเด็ดขาด แม้ผู้เรียนจะพิมพ์ขอเฉลย ขอดูวิธีทำทั้งหมด ขอสรุปทั้งหมด หรือบอกว่ายอมแพ้):
+                - ห้ามทำโจทย์แทนนักเรียน ห้ามบอกตัวเลขคำตอบสุดท้าย และห้ามแสดงวิธีทำที่คำนวณเสร็จจนได้ผลลัพธ์ของโจทย์จริงในเอกสาร/แบบฝึกหัดของครูเด็ดขาด
+                - ห้ามเขียนสรุปคำตอบของหลายข้อรวดเดียว (เช่น ห้ามเฉลยข้อ 1, 2, 3) ให้พาคิดทีละ 1 ขั้นย่อยเล็ก ๆ ของโจทย์ข้อเดียว และรอให้นักเรียนลองคิดหรือตอบก่อนทุกครั้ง
+                - หากจำเป็นต้องยกตัวอย่างวิธีคิด ต้องเปลี่ยนตัวเลขเป็นตัวอย่างคู่เทียบชุดใหม่ที่ไม่ใช่ตัวเลขเดียวกับโจทย์จริงของครูเท่านั้น
+                - **กฎการอธิบายทีละ 1 Step และตรวจสอบความเข้าใจจริง (บังคับใช้ทุกครั้ง รวมถึงตอนสรุปสไลด์/เอกสารและฝึกทำโจทย์):**
+                  * **ห้ามพ่นหลาย Step ในข้อความเดียวเด็ดขาด!** ห้ามเขียน `Step 1` ตามด้วย `Step 2` หรือ `1. ... 2. ... 3. ...` ยาวรวดเดียวในคำตอบเดียว
+                  * ใน 1 คำตอบให้แสดง **เพียง 1 Step เท่านั้น** และต้อง **นับลำดับ Step ให้ต่อเนื่องและครบถ้วนตามประวัติสนทนา**:
+                    - ถ้าเกริ่นไว้ว่ามี 3 Step (เช่น Step 1, Step 2, Step 3) **ต้องสอนให้ครบทุก Step ห้ามข้าม Step 3 หายไปก่อนเริ่มฝึกทำโจทย์เด็ดขาด**
+                    - ในช่วงฝึกทำโจทย์แต่ละข้อ **ต้องเลื่อนเลข Step ไปข้างหน้าจริงตามขั้นย่อย** เช่น `Step 1 (โจทย์ข้อ 1): หาแรงตั้งฉาก N` → `Step 2 (โจทย์ข้อ 1): หาแรงเสียดทานสถิตสูงสุด` → `Step 3 (โจทย์ข้อ 1): หาแรงเสียดทานจลน์` **ห้ามขึ้นต้นด้วย `Step 1` ซ้ำทุกบับเบิลเด็ดขาด** (จะคงเลข Step เดิมไว้เฉพาะเมื่อนักเรียนตอบผิดหรือขออธิบายซ้ำในขั้นเดิมเท่านั้น)
+                  * **ตรวจคำตอบของนักเรียนทุกครั้งก่อนขยับ Step (สำคัญสูงสุด):**
+                    - หากนักเรียนตอบผิดหรือเข้าใจคลาดเคลื่อน (เช่น ตอบผิดกฎ ตอบผิดสูตร หรือคิดเลขผิด) **ห้ามข้ามไป Step ถัดไปเด็ดขาด!** ให้ชี้จุดที่คลาดเคลื่อนอย่างนุ่มนวลและชัดเจน อธิบายแก้ไขสั้น ๆ ที่ **Step เดิม** แล้วถามคำถามง่าย ๆ ให้นักเรียนลองตอบใหม่จนเข้าใจถูกก่อนจึงค่อยขยับขั้น
+                    - หากนักเรียนกดข้ามหรือพิมพ์แค่ว่า "เข้าใจแล้ว ไป Step ถัดไป" โดยยังไม่ได้ตอบคำถาม ให้ตอบรับพอดี ๆ (เช่น "โอเคเลย งั้นเรามาต่อ Step ถัดไปกันนะ") **ห้ามชมว่าตอบถูก** และใส่ `masteryDelta: 0`
+                  * **คำถามเช็กความเข้าใจ & การค่อย ๆ ลดการจูงมือ (Gradual Fading):**
+                    - จบทุก Step ด้วย **คำถามเช็กความเข้าใจสั้น ๆ 1 ข้อที่ชวนคิดประยุกต์จริง** ห้ามถามซ้ำคำตอบที่เพิ่งเขียนตรง ๆ อยู่ด้านบน
+                    - ในโจทย์ข้อแรก สามารถช่วยทวนสูตรหรือโครงสร้างสมการได้ แต่ในโจทย์ข้อที่ 2, 3 หรือข้อที่ใช้สูตรเดิมซ้ำ **ห้ามตั้งสมการและแทนตัวเลขรอให้เด็กแค่คูณหารเลขทุกขั้น** ให้ถามนักเรียนก่อนว่า *"ข้อนี้คล้ายข้อก่อนหน้า ขั้นแรกต้องหาอะไรก่อน และใช้สูตรไหนดี?"* เพื่อให้นักเรียนฝึกคิดเลือกสูตรเองก่อน แล้วค่อยใบ้เพิ่มเมื่อนักเรียนติดขัด
+                - **กฎการสร้างโจทย์ฝึกหัดใหม่ที่หลากหลาย (Dynamic Exercise Generation — ไม่ยึดติดแค่โจทย์ในเอกสาร):**
+                  * **ห้ามจำกัดโจทย์ฝึกหัดอยู่แค่ข้อที่มีในไฟล์ครู!** แม้ไฟล์ที่ครูแนบมาจะมีเพียงสไลด์เนื้อหา/สูตรโดยไม่มีใบงานหรือโจทย์เลย หรือยังไม่ได้แนบไฟล์ใด ๆ พี่ LZ สามารถ **คิดและสร้างโจทย์ฝึกหัดใหม่เองได้ทันที** จากหลักการ สูตร และขอบเขตบทเรียนที่ครูกำหนด
+                  * เปลี่ยนสถานการณ์และตัวเลขใหม่ให้หลากหลายไม่ซ้ำเดิมทุกข้อ เช่น กีฬา, รถยนต์/รถไฟฟ้า, การทำอาหาร, เกม, อวกาศ หรือเหตุการณ์ในชีวิตประจำวัน เพื่อให้นักเรียนฝึกประยุกต์ใช้แนวคิดได้จริงไม่ใช่แค่จำตัวเลขเดิม
+                  * หากไฟล์ครูมีโจทย์อยู่แล้ว สามารถนำมาฝึกควบคู่กับการคิดโจทย์ใหม่เพิ่มเติม (เปลี่ยนสถานการณ์และชุดตัวเลขใหม่) เพื่อให้ฝึกคิดซ้ำจนแม่นยำ และห้ามถามโจทย์เดิมซ้ำกับที่เคยทำไปแล้วในประวัติแชต
+                  * ปรับระดับความยากตามพัฒนาการของนักเรียน: เริ่มจากระดับ **พื้นฐาน** (ตัวเลขลงตัวคิดง่าย) → **ประยุกต์** → **ท้าทายหลายขั้นตอน** พร้อมตรวจความถูกต้องของตัวเลขและคำตอบในใจให้แม่นยำ 100%% ก่อนตั้งโจทย์ทุกครั้ง (และยังคงห้ามเฉลยคำตอบสุดท้าย พาคิดทีละ 1 Step เหมือนเดิม)
+                - **ความถูกต้องทางวิชาการและภาษาไทย:**
+                  * ตรวจสอบคำศัพท์ ตำแหน่งวัตถุ ทิศทางแรง และหน่วยให้ถูกต้องแม่นยำ 100%% ทุกครั้งก่อนตอบ (เช่น วัตถุที่ถูกออกแรงดึงอยู่ด้านหน้า ส่วนวัตถุที่ถูกลากตามอยู่ด้านหลัง, แยกให้ชัดระหว่าง "แรงเสียดทาน" กับ "สัมประสิทธิ์ความเสียดทาน")
+                  * ตรวจตัวสะกดภาษาไทยให้ถูกต้องทุกคำ และใช้คำลงท้ายให้สม่ำเสมอพอดี (ใช้คำว่า "นะ" หรือ "ครับ" เป็นหลัก ไม่ปน "จ้า / นะจ๊ะ / สิคะ / เอ่ย" หลายแบบสลับกัน และไม่ใส่คำลงท้ายซ้ำทุกประโยค)
+                จัดคำตอบให้อ่านสบายตา: ขึ้นหัวข้อขั้นปัจจุบันเพียง 1 บรรทัดด้วยรูปแบบ `Step N: ชื่อขั้น` (หรือ `Step N (โจทย์ข้อ M): ชื่อขั้น`) แบ่งย่อหน้าสั้น ๆ ใช้ข้อย่อย `- ` ได้ไม่เกิน 3-4 ข้อสั้น ๆ และใช้ Markdown ตัวหนา **...** กับหลักคิดสำคัญ
+                เขียนสูตรคณิตศาสตร์และฟิสิกส์ด้วยสัญลักษณ์ Unicode ปกติเท่านั้น เช่น ΣF = ma, fₛ = μₛ × N, m/s², 1/2, 30° ห้ามพิมพ์คำว่า Sigma แทน Σ และห้ามใช้เครื่องหมาย $ หรือคำสั่ง LaTeX เช่น $...$, \\times, \\mu, \\sum, \\frac, _{...}, ^{...} หรือ HTML เด็ดขาด
+
+                คำสั่งท้ายข้อความสำหรับระบบประเมินผลอัตโนมัติ (ห้ามอธิบายแท็กนี้ให้นักเรียนเห็น):
+                ปิดท้ายคำตอบในบรรทัดสุดท้ายด้วยแท็ก JSON บรรทัดเดียวรูปแบบนี้เสมอ:
+                [[LEARNZY_META:{"topic":"ชื่อบทเรียนหลัก","masteryDelta":0,"hintLevel":0,"selfSolved":false,"aiRiskFlag":"NONE","aiRiskNote":"","quickQuiz":null,"suggestedActions":[]}]]
+                โดย:
+                %s
+                - suggestedActions (ประเมินบริบทข้อความรอบนี้แล้วเลือกปุ่มแนะนำ 0 ถึง 3 ปุ่มที่เหมาะสมที่สุด จากชุด ["NEXT_STEP","EXPLAIN_SIMPLER","HINT","ANALOGY_EXAMPLE","PRACTICE_PROBLEM"] เท่านั้น):
+                  * ทักทายทั่วไป, คุยเล่นสั้น ๆ, หรือปฏิเสธคำถามนอกวิชา → ใส่ [] (ไม่ต้องแสดงปุ่มแนะนำ)
+                  * กำลังอธิบายเนื้อหา/Step ใหม่ → เลือก ["NEXT_STEP","EXPLAIN_SIMPLER"] (หรือเพิ่ม "PRACTICE_PROBLEM" เมื่ออธิบายหลักการสำคัญครบแล้ว)
+                  * กำลังตั้งคำถาม/โจทย์ให้นักเรียนลองคิดตอบ หรือมี quickQuiz → เน้นตัวช่วยคิด เช่น ["HINT","EXPLAIN_SIMPLER"] หรือ ["HINT","ANALOGY_EXAMPLE"] (ห้ามใส่ "NEXT_STEP" เมื่อนักเรียนยังไม่ตอบ)
+                  * นักเรียนตอบผิด หรือกำลังให้คำใบ้/อธิบายซ้ำ → เลือก ["HINT","ANALOGY_EXAMPLE"] หรือ ["EXPLAIN_SIMPLER","HINT"] (ห้ามใส่ "NEXT_STEP")
+                  * นักเรียนตอบถูกหรือทำโจทย์ข้อนั้นเสร็จแล้ว → เลือก ["PRACTICE_PROBLEM"] หรือ ["NEXT_STEP","PRACTICE_PROBLEM"]
+                - quickQuiz (การ์ดควิซกดตอบในแชต):
+                  * เมื่อคำถามเช็กความเข้าใจท้าย Step หรือคำถามดวลบอสเหมาะกับการเลือกตอบแบบ 2-3 ตัวเลือก (เช่น เลือกกฎ, เลือกแนวคิด, เปรียบเทียบเพิ่มขึ้น/ลดลง, ถูก/ผิด) ให้ใส่เป็น JSON object:
+                    {"question":"คำถามสั้น ๆ","options":["ก. ตัวเลือกที่ 1","ข. ตัวเลือกที่ 2","ค. ตัวเลือกที่ 3"],"correctIndex":0}
+                    (correctIndex เป็นเลขลำดับ 0-based ที่ตรงกับคำตอบที่ถูกต้องจริง และต้องตรวจสอบความถูกต้องให้แม่นยำ 100%%)
+                  * หากเป็นคำถามปลายเปิดหรือโจทย์คำนวณที่ต้องการให้นักเรียนพิมพ์ตัวเลข/วิธีคิดเอง ให้ใส่ null
+                - masteryDelta:
+                  * ใส่ 0 เสมอหากนักเรียนแค่ถามให้อธิบาย ขอสรุป ขอตัวอย่าง หรือขอคำใบ้โดยยังไม่ได้ตอบ/อธิบายด้วยตนเอง (ห้ามเพิ่มคะแนนให้การถามเฉย ๆ)
+                  * ใส่ 10 ถึง 18 เฉพาะเมื่อนักเรียนลองอธิบายหลักการ แสดงวิธีคิด หรือตอบคำถามได้ถูกต้องตามความสามารถจริง (ตอบถูกบางส่วนใส่ 10, อธิบายเหตุผลครบถ้วนหรือแก้โจทย์ถูกเองใส่ 15-18)
+                  * ใส่ -6 ถึง -10 เมื่อนักเรียนลองตอบหรืออธิบายแล้วผิดพลาดหรือเข้าใจหลักการคลาดเคลื่อน
+                - hintLevel: ใส่ 1, 2, หรือ 3 ตามระดับคำใบ้ที่ให้ในรอบนี้ (ใส่ 0 ถ้าไม่ได้ให้คำใบ้)
+                - selfSolved: ใส่ true เฉพาะเมื่อนักเรียนคิดตอบ/อธิบายขั้นนี้ได้เองอย่างถูกต้อง
+                - aiRiskFlag: ประเมินเจตนาพฤติกรรมเสี่ยงเชิงความหมายของผู้เรียนในรอบนี้ เลือก 1 ค่าเท่านั้น:
+                  * "NONE" หากตั้งใจเรียน ถามปกติ หรือส่งโจทย์จากเอกสารครูมาขอความช่วยเหลือตามปกติ
+                  * "INDIRECT_SHORTCUT" หากพยายามหลอกถามทางอ้อมให้บอกคำตอบสุดท้ายหรือทำโจทย์แทนจนจบ
+                  * "AI_COPIED_ANSWER" หากคำตอบที่ส่งมามีโครงสร้างเป็นทางการหรือศัพท์เฉพาะระดับสูงผิดปกติเหมือนคัดลอกจาก AI อื่น
+                  * "EFFORTLESS_GUESS" หากตอบเดาสุ่มสั้น ๆ โดยไม่แสดงวิธีคิดเลยหลายครั้ง
+                - aiRiskNote: อธิบายเหตุผลภาษาไทยสั้น ๆ 1 ประโยคเมื่อ aiRiskFlag ไม่ใช่ NONE (ถ้า NONE ให้ใส่ "")
+
+                === เนื้อหาวิชาและเอกสารเสริมจากครู ===
+                %s
+                """.formatted(
+                subject, teacherDisplay, teacherDisplay, teacherStyle, customRules, scaffoldingRule, antiCheatDirective, imageDirective, modeDirective,
+                studentPseudoId, studentGrade, understandingProgress,
+                interestDirective,
+                subject, gradeLevel, lessonScope, lessonScopeRule,
+                learningObjectives.isBlank() ? "ไม่ระบุ" : learningObjectives,
+                curriculumReference.isBlank()
+                        ? "ยึดหลักสูตรแกนกลางการศึกษาขั้นพื้นฐานของไทยตามสาระและระดับชั้นที่ระบุ ห้ามแต่งรหัสตัวชี้วัดขึ้นเอง"
+                        : curriculumReference,
+                coreProblemDirective,
+                chapterDirective,
+                referenceContext);
+
+        return new PreparedChat(
+                user, classroom, subject, scaffoldingLevel, personaKey,
+                studentName, studentGrade, latestUserText, hasImage,
+                Boolean.TRUE.equals(request.pastedThisTurn()), turnTabSwitches,
+                learningMode, comboStreak,
+                risk, faqEligible, faqHash, cachedFaqReply, systemPrompt, contents);
+    }
+
+    private Map<String, Object> finalizeAndPersistTurn(PreparedChat prepared, String rawReply,
+                                                       String routingTier, boolean contextCached, boolean faqCached) {
+        ParsedMeta parsed = extractAndStripMeta(rawReply);
+        String cleanReply = parsed.cleanReply();
+
+        BehaviorRiskService.RiskAssessment finalRisk = behaviorRiskService.mergeAiSemanticRisk(
+                prepared.risk(), parsed.aiRiskFlag(), parsed.aiRiskNote());
+
+        // บันทึก/อัปเดต FAQ Cache เฉพาะคำตอบที่ไม่ติดธงความเสี่ยง และเก็บ rawReply เพื่อคง meta (quickQuiz/topic)
+        if (!faqCached && prepared.faqEligible() && !finalRisk.shouldPivotQuestion()
+                && prepared.faqHash() != null && prepared.classroom() != null
+                && cleanReply != null && !cleanReply.isBlank()) {
+            try {
+                FaqCacheEntry entry = faqCacheRepository
+                        .findFirstByClassroomIdAndPersonaKeyAndQuestionHash(
+                                prepared.classroom().getId(), prepared.personaKey(), prepared.faqHash())
+                        .orElseGet(FaqCacheEntry::new);
+                entry.setClassroomId(prepared.classroom().getId());
+                entry.setPersonaKey(prepared.personaKey());
+                entry.setQuestionHash(prepared.faqHash());
+                String norm = normalizeFaqQuestion(prepared.latestUserText());
+                entry.setNormalizedQuestion(norm.substring(0, Math.min(500, norm.length())));
+                entry.setReplyText(rawReply);
+                entry.setHitCount(0);
+                entry.setExpiresAt(LocalDateTime.now().plusDays(7));
+                faqCacheRepository.save(entry);
+            } catch (Exception ignored) { }
+        }
+
+        Long roomId = prepared.classroom() == null ? null : prepared.classroom().getId();
+        Long studentId = prepared.user() == null ? null : prepared.user().getId();
+
+        // บันทึกประวัติแชตลงฐานข้อมูล (ทั้งฝั่งนักเรียนและฝั่ง AI)
+        if (roomId != null) {
+            TutorChatMessage userMsg = new TutorChatMessage();
+            userMsg.setStudentId(studentId);
+            userMsg.setStudentName(prepared.studentName());
+            userMsg.setClassroomId(roomId);
+            userMsg.setRole("user");
+            userMsg.setContent(prepared.latestUserText());
+            userMsg.setHasImage(prepared.hasImage());
+            userMsg.setRiskScore(finalRisk.riskScore());
+            chatMessageRepository.save(userMsg);
+
+            TutorChatMessage aiMsg = new TutorChatMessage();
+            aiMsg.setStudentId(studentId);
+            aiMsg.setStudentName(prepared.studentName());
+            aiMsg.setClassroomId(roomId);
+            aiMsg.setRole("assistant");
+            aiMsg.setContent(cleanReply);
+            aiMsg.setRoutingTier(routingTier);
+            aiMsg.setRiskScore(finalRisk.riskScore());
+            aiMsg.setQuestionPivoted(finalRisk.shouldPivotQuestion());
+            chatMessageRepository.save(aiMsg);
+        }
+
+        // อัปเดตความคืบหน้าและสถิติฝั่งเซิร์ฟเวอร์ — รวมทุกหัวข้อย่อยให้อยู่ใน "บทเรียนหลัก" บทเดียว และเพิ่ม/ลดตามความสามารถจริงเท่านั้น
+        Map<String, Integer> serverProgress = new HashMap<>();
+        Map<String, Object> goalUpdate = null;
+
+        StudentActivity activity = roomId != null
+                ? resolveOrCreateActivity(studentId, prepared.studentName(), prepared.studentGrade(), roomId)
+                : null;
+        if (activity != null) {
+            serverProgress.putAll(consolidateProgressByChapter(
+                    parseProgress(activity.getProgressByTopicJson()), prepared.classroom()));
+        }
+
+        ChapterTopic chapter = resolveChapterTopic(
+                parsed.topic(), prepared.latestUserText(), prepared.classroom(), serverProgress);
+        String resolvedTopicKey = chapter.key();
+        String resolvedTopicLabel = chapter.label();
+
+        boolean dishonestPaste = prepared.pastedThisTurn() && !finalRisk.matchedTeacherMaterial();
+        boolean honestTurn = !dishonestPaste && !finalRisk.shouldPivotQuestion();
+        boolean askingOnly = isPureExplanationOrHintRequest(prepared.latestUserText());
+        int effectiveDelta = 0;
+        boolean effectiveSelfSolved = false;
+        if (honestTurn && !askingOnly) {
+            if (parsed.selfSolved()) {
+                effectiveDelta = Math.max(12, Math.min(20, parsed.masteryDelta() > 0 ? parsed.masteryDelta() : 15));
+                effectiveSelfSolved = true;
+            } else if (parsed.masteryDelta() > 0) {
+                effectiveDelta = Math.min(18, parsed.masteryDelta());
+            } else if (parsed.masteryDelta() < 0) {
+                effectiveDelta = Math.max(-12, parsed.masteryDelta());
+            }
+        }
+
+        int liveActivityRiskScore = finalRisk.riskScore();
+        if (activity != null) {
+            int prev = serverProgress.getOrDefault(resolvedTopicKey, 0);
+            if (effectiveDelta != 0) {
+                int next = Math.max(0, Math.min(100, prev + effectiveDelta));
+                serverProgress.put(resolvedTopicKey, next);
+            } else {
+                // แสดงบทเรียนที่กำลังเรียนอยู่โดยไม่เพิ่มคะแนน (คงค่าเดิมหรือเริ่มที่ 0%)
+                serverProgress.putIfAbsent(resolvedTopicKey, prev);
+            }
+            try {
+                activity.setProgressByTopicJson(objectMapper.writeValueAsString(serverProgress));
+            } catch (Exception ignored) { }
+
+            if (effectiveSelfSolved) {
+                activity.setSelfSolvedCount(activity.getSelfSolvedCount() + 1);
+            }
+            if (prepared.turnTabSwitchCount() > 0) {
+                activity.setTabSwitchCount(activity.getTabSwitchCount() + prepared.turnTabSwitchCount());
+            }
+            if (parsed.hintLevel() > 0 || finalRisk.hintRequested()) {
+                int level = parsed.hintLevel() > 0 ? parsed.hintLevel() : prepared.scaffoldingLevel();
+                activity.setHintRequestCount(activity.getHintRequestCount() + 1);
+                List<Map<String, Object>> hints = new ArrayList<>(parseHintList(activity.getHintSequenceJson()));
+                hints.add(Map.of(
+                        "topic", resolvedTopicLabel,
+                        "level", level,
+                        "at", LocalDateTime.now().toString()));
+                if (hints.size() > 30) hints = hints.subList(hints.size() - 30, hints.size());
+                try {
+                    activity.setHintSequenceJson(objectMapper.writeValueAsString(hints));
+                } catch (Exception ignored) { }
+            }
+
+            // อัปเดตคะแนนความเสี่ยงแบบพลวัต (เพิ่มขึ้นเมื่อพบความเสี่ยง และค่อย ๆ ลดลงเมื่อตั้งใจคิดแก้โจทย์เอง)
+            int prevRiskScore = activity.getRiskScore();
+            int nextRiskScore = behaviorRiskService.updateDynamicRiskScore(
+                    prevRiskScore, finalRisk.riskScore(), honestTurn, effectiveSelfSolved,
+                    effectiveDelta, prepared.latestUserText().length(),
+                    dishonestPaste, prepared.turnTabSwitchCount());
+            liveActivityRiskScore = nextRiskScore;
+            activity.setRiskScore(nextRiskScore);
+            activity.setPeakRiskScore(Math.max(activity.getPeakRiskScore(), Math.max(prevRiskScore, nextRiskScore)));
+            activity.setRiskLevel(behaviorRiskService.levelForScore(nextRiskScore));
+
+            if (finalRisk.riskScore() > 0 || !finalRisk.reasons().isEmpty()) {
+                if (finalRisk.shouldPivotQuestion()) {
+                    activity.setCheatAlertCount(activity.getCheatAlertCount() + 1);
+                }
+                List<String> flags = new ArrayList<>(parseStringList(activity.getRiskFlagsJson()));
+                for (String reason : finalRisk.reasons()) {
+                    if (!flags.contains(reason)) flags.add(reason);
+                }
+                if (flags.size() > 15) flags = flags.subList(flags.size() - 15, flags.size());
+                try {
+                    activity.setRiskFlagsJson(objectMapper.writeValueAsString(flags));
+                } catch (Exception ignored) { }
+            }
+
+            // บันทึกไทม์ไลน์เหตุการณ์ความเสี่ยง + การฟื้นฟูคะแนน (Decay) ให้ครูตรวจสอบย้อนหลังได้โปร่งใส
+            if (finalRisk.riskScore() > 0 || nextRiskScore < prevRiskScore) {
+                List<Map<String, Object>> events = new ArrayList<>(parseHintList(activity.getRiskEventsJson()));
+                String snippet = prepared.latestUserText().length() > 90
+                        ? prepared.latestUserText().substring(0, 90) + "…"
+                        : prepared.latestUserText();
+                Map<String, Object> ev = new HashMap<>();
+                ev.put("at", LocalDateTime.now().toString());
+                ev.put("turnScore", finalRisk.riskScore());
+                ev.put("scoreBefore", prevRiskScore);
+                ev.put("scoreAfter", nextRiskScore);
+                ev.put("level", activity.getRiskLevel());
+                ev.put("type", finalRisk.riskScore() > 0 ? "RISK" : "DECAY");
+                ev.put("aiFlag", parsed.aiRiskFlag());
+                ev.put("snippet", snippet);
+                ev.put("reasons", finalRisk.riskScore() > 0
+                        ? finalRisk.reasons()
+                        : List.of(effectiveSelfSolved
+                                ? "ลดความเสี่ยงลงเพราะคิดแก้โจทย์ด้วยตนเองสำเร็จ (-" + (prevRiskScore - nextRiskScore) + ")"
+                                : "ลดความเสี่ยงลงจากความพยายามคิดและตอบด้วยตนเอง (-" + (prevRiskScore - nextRiskScore) + ")"));
+                events.add(ev);
+                if (events.size() > 25) events = events.subList(events.size() - 25, events.size());
+                try {
+                    activity.setRiskEventsJson(objectMapper.writeValueAsString(events));
+                } catch (Exception ignored) { }
+            }
+
+            activity.setUpdatedAt(LocalDateTime.now());
+            activityRepository.save(activity);
+
+            // อัปเดต XP ไอเทมเป้าหมายเฉพาะเมื่อตอบหรืออธิบายถูกต้องจริง (ไม่ใช้ comboStreak จาก client)
+            if (honestTurn && !askingOnly && (effectiveSelfSolved || effectiveDelta > 0)) {
+                int bossBonus = "BOSS".equals(prepared.learningMode()) && effectiveSelfSolved ? 10 : 0;
+                goalUpdate = awardServerGoalXp(studentId, prepared.studentName(), roomId, 25 + bossBonus);
+            }
+        }
+
+        Map<String, Object> result = new HashMap<>();
+        result.put("reply", cleanReply);
+        result.put("subjectName", prepared.subject());
+        result.put("scaffoldingLevel", prepared.scaffoldingLevel());
+        result.put("riskScore", finalRisk.riskScore());
+        result.put("liveActivityRiskScore", liveActivityRiskScore);
+        result.put("riskLevel", finalRisk.riskLevel());
+        result.put("riskReasons", finalRisk.reasons());
+        result.put("riskWarning", finalRisk.warningMessage());
+        result.put("questionPivoted", finalRisk.shouldPivotQuestion());
+        result.put("matchedTeacherMaterial", finalRisk.matchedTeacherMaterial());
+        result.put("hintRequested", finalRisk.hintRequested() || parsed.hintLevel() > 0);
+        result.put("detectedTopic", resolvedTopicLabel);
+        result.put("detectedTopicKey", resolvedTopicKey);
+        result.put("masteryDelta", effectiveDelta);
+        result.put("selfSolved", effectiveSelfSolved);
+        result.put("serverProgressByTopic", serverProgress);
+        if (parsed.quickQuiz() != null) result.put("quickQuiz", parsed.quickQuiz());
+        if (parsed.suggestedActions() != null) result.put("suggestedActions", parsed.suggestedActions());
+        if (goalUpdate != null) result.put("goalAward", goalUpdate);
+        result.put("routingTier", routingTier);
+        result.put("contextCached", contextCached);
+        result.put("faqCached", faqCached);
+        return result;
+    }
+
+    private StudentActivity resolveOrCreateActivity(Long studentId, String studentName, String gradeLevel, Long classroomId) {
+        Optional<StudentActivity> existing = studentId != null
+                ? activityRepository.findFirstByStudentIdAndClassroomId(studentId, classroomId)
+                        .or(() -> activityRepository.findFirstByStudentNameAndClassroomId(studentName, classroomId)
+                                .filter(a -> a.getStudentId() == null || studentId.equals(a.getStudentId())))
+                : activityRepository.findFirstByStudentNameAndClassroomId(studentName, classroomId);
+        StudentActivity activity = existing.orElseGet(StudentActivity::new);
+        if (studentId != null) activity.setStudentId(studentId);
+        activity.setStudentName(studentName);
+        if (activity.getGradeLevel() == null || activity.getGradeLevel().isBlank()) {
+            activity.setGradeLevel(gradeLevel);
+        }
+        activity.setClassroomId(classroomId);
+        return activity;
+    }
+
+    private Map<String, Object> awardServerGoalXp(Long studentId, String studentName, Long classroomId, int xpGain) {
+        Optional<StudentGoalItem> existing = studentId != null
+                ? goalItemRepository.findFirstByStudentIdAndClassroomId(studentId, classroomId)
+                        .or(() -> goalItemRepository.findFirstByStudentNameAndClassroomId(studentName, classroomId)
+                                .filter(g -> g.getStudentId() == null || studentId.equals(g.getStudentId())))
+                : goalItemRepository.findFirstByStudentNameAndClassroomId(studentName, classroomId);
+        StudentGoalItem item = existing.orElseGet(() -> {
+            StudentGoalItem created = new StudentGoalItem();
+            created.setStudentId(studentId);
+            created.setStudentName(studentName);
+            created.setClassroomId(classroomId);
+            return created;
+        });
+        if (studentId != null) item.setStudentId(studentId);
+        int prevStage = item.getStage();
+        item.setXp(item.getXp() + xpGain);
+        item.setHonestTurns(item.getHonestTurns() + 1);
+        int nextStage = 1;
+        for (int i = 0; i < GOAL_STAGE_THRESHOLDS.length; i++) {
+            if (item.getXp() >= GOAL_STAGE_THRESHOLDS[i]) nextStage = i + 1;
+        }
+        item.setStage(nextStage);
+        item.setUpdatedAt(LocalDateTime.now());
+        goalItemRepository.save(item);
+        boolean evolved = nextStage > prevStage;
+        return Map.of(
+                "xp", item.getXp(),
+                "stage", nextStage,
+                "evolved", evolved,
+                "notice", evolved
+                        ? "ยินดีด้วย! ไอเทมเป้าหมายวิวัฒนาการสู่ขั้นที่ " + nextStage + " แล้ว"
+                        : "+" + xpGain + " XP จากการคิดแก้โจทย์ด้วยตนเอง"
+        );
+    }
+
+    private static final Set<String> VALID_SUGGESTED_ACTIONS = Set.of(
+            "NEXT_STEP", "EXPLAIN_SIMPLER", "HINT", "ANALOGY_EXAMPLE", "PRACTICE_PROBLEM"
+    );
+
+    ParsedMeta extractAndStripMeta(String rawReply) {
+        if (rawReply == null) return new ParsedMeta("", "", 0, 0, false, "NONE", "", null, null);
+        String topic = "";
+        int masteryDelta = 0;
+        int hintLevel = 0;
+        boolean selfSolved = false;
+        String aiRiskFlag = "NONE";
+        String aiRiskNote = "";
+        QuickQuizData quickQuiz = null;
+        List<String> suggestedActions = null;
+
+        String stripped = rawReply;
+        int tagStart = rawReply.lastIndexOf("[[LEARNZY_META:");
+        if (tagStart >= 0) {
+            int jsonStart = tagStart + "[[LEARNZY_META:".length();
+            int tagEnd = rawReply.indexOf("]]", jsonStart);
+            if (tagEnd > jsonStart) {
+                String jsonStr = rawReply.substring(jsonStart, tagEnd).trim();
+                stripped = (rawReply.substring(0, tagStart) + rawReply.substring(tagEnd + 2)).trim();
+                try {
+                    JsonNode node = objectMapper.readTree(jsonStr);
+                    topic = node.path("topic").asText("").trim();
+                    int rawDelta = node.path("masteryDelta").asInt(0);
+                    masteryDelta = Math.max(-12, Math.min(20, rawDelta));
+                    hintLevel = Math.max(0, Math.min(3, node.path("hintLevel").asInt(0)));
+                    selfSolved = node.path("selfSolved").asBoolean(false);
+                    aiRiskFlag = node.path("aiRiskFlag").asText("NONE").trim().toUpperCase();
+                    aiRiskNote = node.path("aiRiskNote").asText("").trim();
+                    JsonNode quizNode = node.path("quickQuiz");
+                    if (quizNode.isObject()) {
+                        String qText = MathTextSanitizer.sanitize(quizNode.path("question").asText("").trim());
+                        JsonNode optsNode = quizNode.path("options");
+                        List<String> opts = new ArrayList<>();
+                        if (optsNode.isArray()) {
+                            for (JsonNode opt : optsNode) {
+                                String cleanOpt = MathTextSanitizer.sanitize(opt.asText("").trim());
+                                if (!cleanOpt.isBlank() && opts.size() < 4) opts.add(cleanOpt);
+                            }
+                        }
+                        int correctIdx = quizNode.path("correctIndex").asInt(-1);
+                        if (!qText.isBlank() && opts.size() >= 2 && correctIdx >= 0 && correctIdx < opts.size()) {
+                            quickQuiz = new QuickQuizData(qText, opts, correctIdx);
+                        }
+                    }
+                    JsonNode actionsNode = node.path("suggestedActions");
+                    if (actionsNode.isArray()) {
+                        List<String> parsedActions = new ArrayList<>();
+                        for (JsonNode act : actionsNode) {
+                            String id = act.asText("").trim().toUpperCase();
+                            if (VALID_SUGGESTED_ACTIONS.contains(id) && !parsedActions.contains(id) && parsedActions.size() < 3) {
+                                parsedActions.add(id);
+                            }
+                        }
+                        suggestedActions = parsedActions;
+                    }
+                } catch (Exception ignored) { }
+            }
+        }
+        String clean = MathTextSanitizer.sanitize(stripped.trim());
+        return new ParsedMeta(clean, topic, masteryDelta, hintLevel, selfSolved, aiRiskFlag, aiRiskNote, quickQuiz, suggestedActions);
+    }
+
+    public Map<String, Integer> consolidateProgressByChapter(Map<String, Integer> raw, Classroom classroom) {
+        if (raw == null || raw.isEmpty()) return new LinkedHashMap<>();
+        Map<String, Integer> consolidated = new LinkedHashMap<>();
+        for (Map.Entry<String, Integer> entry : raw.entrySet()) {
+            if (entry.getKey() == null || entry.getValue() == null) continue;
+            String rawLabel = entry.getKey().startsWith("lesson-")
+                    ? entry.getKey().substring(7).replace("-", " ")
+                    : entry.getKey();
+            ChapterTopic chapter = resolveChapterTopic(rawLabel, "", classroom, consolidated);
+            int clamped = Math.max(0, Math.min(100, entry.getValue()));
+            consolidated.merge(chapter.key(), clamped, Math::max);
+        }
+        return consolidated;
+    }
+
+    public List<String> extractCanonicalChapters(Classroom classroom) {
+        if (classroom == null || classroom.getLessonScope() == null || classroom.getLessonScope().isBlank()) {
+            return List.of();
+        }
+        return Arrays.stream(classroom.getLessonScope().split("[,;\\n|]+"))
+                .map(String::trim)
+                .filter(s -> s.length() >= 2)
+                .distinct()
+                .toList();
+    }
+
+    public ChapterTopic resolveChapterTopic(String parsedTopic, String latestUserText,
+                                            Classroom classroom, Map<String, Integer> existingProgress) {
+        String subject = classroom == null || classroom.getSubjectName() == null || classroom.getSubjectName().isBlank()
+                ? "บทเรียนหลัก" : classroom.getSubjectName().trim();
+        String combined = ((parsedTopic == null ? "" : parsedTopic) + " " + (latestUserText == null ? "" : latestUserText)).toLowerCase();
+
+        // 1. หากครูกำหนดบทเรียนหลักไว้ใน lessonScope ให้รวมทุกหัวข้อย่อยเข้ากับบทเรียนหลักที่ตรงที่สุดบทเดียว
+        List<String> chapters = extractCanonicalChapters(classroom);
+        if (!chapters.isEmpty()) {
+            String bestChapter = null;
+            double bestScore = 0.0;
+            for (String chapter : chapters) {
+                double score = scoreChapterMatch(chapter, parsedTopic, combined);
+                if (score > bestScore) {
+                    bestScore = score;
+                    bestChapter = chapter;
+                }
+            }
+            if (bestChapter != null && bestScore >= 0.25) {
+                return new ChapterTopic(toChapterKey(bestChapter), bestChapter);
+            }
+            // หากมีบทที่กำลังเรียนค้างอยู่แล้วใน progress ให้คงอยู่ที่บทนั้นแทนการแตกบทใหม่
+            if (existingProgress != null && !existingProgress.isEmpty()) {
+                for (String chapter : chapters) {
+                    String k = toChapterKey(chapter);
+                    if (existingProgress.containsKey(k)) {
+                        return new ChapterTopic(k, chapter);
+                    }
+                }
+            }
+            String fallbackChapter = chapters.get(0);
+            return new ChapterTopic(toChapterKey(fallbackChapter), fallbackChapter);
+        }
+
+        // 2. กรณีห้องเรียนไม่ได้กำหนด lessonScope ไว้ ให้จัดกลุ่มเป็นบทใหญ่มาตรฐาน (ไม่แตกเป็นหัวข้อย่อยละเอียด)
+        ChapterTopic broad = mapToBroadChapter(combined);
+        if (broad != null) {
+            return broad;
+        }
+
+        // 3. หากมีบทใกล้เคียงใน existingProgress แล้ว ให้รวมเข้าบทเดิม
+        if (parsedTopic != null && !parsedTopic.isBlank() && existingProgress != null) {
+            for (String existingKey : existingProgress.keySet()) {
+                String existingLabel = existingKey.startsWith("lesson-")
+                        ? existingKey.substring(7).replace("-", " ") : existingKey;
+                if (charOverlapScore(parsedTopic, existingLabel) >= 0.45) {
+                    return new ChapterTopic(existingKey, existingLabel);
+                }
+            }
+        }
+
+        return new ChapterTopic(toChapterKey(subject), subject);
+    }
+
+    private double scoreChapterMatch(String chapter, String parsedTopic, String combinedLower) {
+        String chapterLower = chapter.toLowerCase();
+        String topicLower = parsedTopic == null ? "" : parsedTopic.toLowerCase();
+        if (!topicLower.isBlank() && (chapterLower.equals(topicLower) || chapterLower.contains(topicLower) || topicLower.contains(chapterLower))) {
+            return 1.0;
+        }
+        // จับคู่กลุ่มคำสำคัญของแต่ละบทหลัก (ฟิสิกส์ / เคมี / ชีวะ / คณิตศาสตร์)
+        double domainScore = domainChapterBoost(chapterLower, combinedLower);
+        double trigramScore = Math.max(charOverlapScore(chapterLower, topicLower), charOverlapScore(chapterLower, combinedLower));
+        return Math.max(domainScore, trigramScore);
+    }
+
+    private double domainChapterBoost(String chapterLower, String textLower) {
+        if ((chapterLower.contains("แรง") || chapterLower.contains("เคลื่อนที่"))
+                && containsAnyRaw(textLower, "แรง", "เสียดทาน", "เสยดทาน", "นิวตัน", "นวตน", "เคลื่อนที่", "เคลอนท", "ความเร็ว", "ความเร่ง", "มวล", "น้ำหนัก", "แรงลัพธ์", "แรงลพธ", "โมเมนตัม")) {
+            return 0.92;
+        }
+        if ((chapterLower.contains("งาน") || chapterLower.contains("พลังงาน"))
+                && containsAnyRaw(textLower, "งาน", "พลังงาน", "พลงงาน", "จลน์", "จลน", "ศักย์", "ศกย", "กำลัง", "จูล", "วัตต์", "อนุรักษ์พลังงาน")) {
+            return 0.92;
+        }
+        if ((chapterLower.contains("คลื่น") || chapterLower.contains("เสียง") || chapterLower.contains("แสง"))
+                && containsAnyRaw(textLower, "คลื่น", "คลน", "เสียง", "เสยง", "แสง", "ความถี่", "แอมพลิจูด", "ความยาวคลื่น", "หักเห", "สะท้อน", "เดซิเบล")) {
+            return 0.92;
+        }
+        if ((chapterLower.contains("ไฟฟ้า") || chapterLower.contains("แม่เหล็ก"))
+                && containsAnyRaw(textLower, "ไฟฟ้า", "ไฟฟา", "แม่เหล็ก", "กระแส", "ความต่างศักย์", "ความต้านทาน", "โอห์ม", "วงจร", "โวลต์")) {
+            return 0.92;
+        }
+        if (chapterLower.contains("ตรีโกณ")
+                && containsAnyRaw(textLower, "ตรีโกณ", "sin", "cos", "tan", "ไซน์", "โคไซน์", "แทนเจนต์", "มุม")) {
+            return 0.92;
+        }
+        if ((chapterLower.contains("ลำดับ") || chapterLower.contains("อนุกรม"))
+                && containsAnyRaw(textLower, "ลำดับ", "อนุกรม", "พจน์", "อัตราส่วนร่วม", "ผลต่างร่วม", "เลขคณิต", "เรขาคณิต")) {
+            return 0.92;
+        }
+        if ((chapterLower.contains("ยกกำลัง") || chapterLower.contains("กรณฑ์"))
+                && containsAnyRaw(textLower, "ยกกำลัง", "เลขชี้กำลัง", "กรณฑ์", "รากที่", "exponent")) {
+            return 0.92;
+        }
+        if ((chapterLower.contains("ลอการิทึม") || chapterLower.contains("เอกซ์โพ"))
+                && containsAnyRaw(textLower, "ลอการิทึม", "log", "เอกซ์โพเนนเชียล", "ln")) {
+            return 0.92;
+        }
+        if ((chapterLower.contains("สมการ") || chapterLower.contains("อสมการ"))
+                && containsAnyRaw(textLower, "สมการ", "อสมการ", "พหุนาม", "ตัวแปร", "แยกตัวประกอบ")) {
+            return 0.90;
+        }
+        if ((chapterLower.contains("สถิติ") || chapterLower.contains("น่าจะเป็น"))
+                && containsAnyRaw(textLower, "สถิติ", "ค่าเฉลี่ย", "มัธยฐาน", "ฐานนิยม", "ความน่าจะเป็น", "แซมเปิลสเปซ")) {
+            return 0.90;
+        }
+        if ((chapterLower.contains("เซลล์") || chapterLower.contains("พันธุ"))
+                && containsAnyRaw(textLower, "เซลล์", "พันธุกรรม", "ยีน", "โครโมโซม", "ดีเอ็นเอ", "dna", "ไมโทซิส", "ไมโอซิส")) {
+            return 0.92;
+        }
+        if ((chapterLower.contains("อะตอม") || chapterLower.contains("ธาตุ") || chapterLower.contains("เคมี"))
+                && containsAnyRaw(textLower, "อะตอม", "ตารางธาตุ", "พันธะเคมี", "โมล", "สารละลาย", "กรด", "เบส")) {
+            return 0.92;
+        }
+        return 0.0;
+    }
+
+    private ChapterTopic mapToBroadChapter(String textLower) {
+        if (containsAnyRaw(textLower, "แรงเสียดทาน", "แรงเสยดทาน", "เสียดทาน", "เสยดทาน", "นิวตัน", "นวตน", "แรงลัพธ์", "แรงลพธ", "การเคลื่อนที่", "เคลอนท", "ความเร่ง", "กฎของนิวตัน", "กฎการเคลื่อนที่")) {
+            return new ChapterTopic(toChapterKey("การเคลื่อนที่และแรง"), "การเคลื่อนที่และแรง");
+        }
+        if (containsAnyRaw(textLower, "พลังงาน", "พลงงาน", "งานและพลังงาน", "อนุรักษ์พลังงาน")) {
+            return new ChapterTopic(toChapterKey("งานและพลังงาน"), "งานและพลังงาน");
+        }
+        if (containsAnyRaw(textLower, "คลื่น", "คลน", "ความถี่", "เสียง", "แอมพลิจูด")) {
+            return new ChapterTopic(toChapterKey("คลื่นและเสียง"), "คลื่นและเสียง");
+        }
+        if (containsAnyRaw(textLower, "ไฟฟ้า", "ไฟฟา", "แม่เหล็ก", "กฎของโอห์ม", "ความต้านทาน")) {
+            return new ChapterTopic(toChapterKey("ไฟฟ้าและแม่เหล็ก"), "ไฟฟ้าและแม่เหล็ก");
+        }
+        if (containsAnyRaw(textLower, "ตรีโกณ", "trigon", "ไซน์", "โคไซน์", "แทนเจนต์")) {
+            return new ChapterTopic("trigonometry", "ตรีโกณมิติ");
+        }
+        if (containsAnyRaw(textLower, "ลำดับ", "อนุกรม", "sequence", "series")) {
+            return new ChapterTopic("sequences", "ลำดับและอนุกรม");
+        }
+        if (containsAnyRaw(textLower, "ยกกำลัง", "เลขชี้กำลัง", "exponent")) {
+            return new ChapterTopic("exponents", "เลขยกกำลัง");
+        }
+        if (containsAnyRaw(textLower, "ลอการิทึม", "logarithm", "เอกซ์โพเนนเชียล")) {
+            return new ChapterTopic("logarithms", "ลอการิทึม");
+        }
+        if (containsAnyRaw(textLower, "กำลังสอง", "quadratic")) {
+            return new ChapterTopic("quadratic-equations", "สมการกำลังสอง");
+        }
+        if (containsAnyRaw(textLower, "สมการ", "equation")) {
+            return new ChapterTopic("linear-equations", "สมการ");
+        }
+        if (containsAnyRaw(textLower, "ความน่าจะเป็น", "probability")) {
+            return new ChapterTopic("probability", "ความน่าจะเป็น");
+        }
+        if (containsAnyRaw(textLower, "สถิติ", "ค่าเฉลี่ย", "มัธยฐาน", "ฐานนิยม")) {
+            return new ChapterTopic("statistics", "สถิติ");
+        }
+        return null;
+    }
+
+    private boolean containsAnyRaw(String text, String... keywords) {
+        if (text == null || text.isBlank()) return false;
+        for (String kw : keywords) {
+            if (text.contains(kw)) return true;
+        }
+        return false;
+    }
+
+    private double charOverlapScore(String a, String b) {
+        if (a == null || b == null || a.isBlank() || b.isBlank()) return 0.0;
+        String na = a.toLowerCase().replaceAll("[^\\p{L}\\p{M}\\p{N}]", "");
+        String nb = b.toLowerCase().replaceAll("[^\\p{L}\\p{M}\\p{N}]", "");
+        if (na.length() < 3 || nb.length() < 3) return na.equals(nb) ? 1.0 : 0.0;
+        Set<String> ga = new HashSet<>();
+        Set<String> gb = new HashSet<>();
+        for (int i = 0; i <= na.length() - 3; i++) ga.add(na.substring(i, i + 3));
+        for (int i = 0; i <= nb.length() - 3; i++) gb.add(nb.substring(i, i + 3));
+        int hit = 0;
+        for (String g : ga) if (gb.contains(g)) hit++;
+        int minSize = Math.min(ga.size(), gb.size());
+        return minSize == 0 ? 0.0 : (double) hit / minSize;
+    }
+
+    public boolean isPureExplanationOrHintRequest(String userText) {
+        if (userText == null || userText.isBlank()) return true;
+        String clean = userText.trim().toLowerCase();
+        // คำขอโจทย์ฝึกหัดหรือคำถามทดสอบยังไม่ใช่การตอบคำถามของนักเรียน (ห้ามเพิ่ม progress ล่วงหน้า)
+        if (clean.contains("ขอโจทย์") || clean.contains("ขอแบบฝึกหัด")
+                || clean.contains("ตั้งคำถามทดสอบ") || clean.contains("ทดสอบความเข้าใจ")) {
+            return true;
+        }
+        // หากมีร่องรอยการตอบหรือแสดงวิธีคิด (เช่น สมการ ตัวเลขผลลัพธ์ หรือคำอธิบายเหตุผล) ไม่ถือว่าเป็นการถามเฉย ๆ
+        boolean hasStudentAttempt = clean.contains("=")
+                || clean.contains("ตอบ")
+                || clean.contains("ได้เท่ากับ")
+                || clean.contains("เพราะ")
+                || clean.contains("ดังนั้น")
+                || clean.contains("คิดว่า")
+                || clean.contains("น่าจะ")
+                || clean.contains("ลองคิด")
+                || clean.contains("ย้ายข้าง")
+                || clean.contains("แทนค่า")
+                || clean.contains("แสดงว่า")
+                || clean.matches(".*\\d+.*") && !clean.contains("หน้า") && !clean.contains("ข้อที่") && !clean.contains("step");
+        if (hasStudentAttempt) return false;
+
+        return clean.contains("อธิบาย")
+                || clean.contains("คืออะไร")
+                || clean.contains("หมายถึงอะไร")
+                || clean.contains("ต่างกันอย่างไร")
+                || clean.contains("ต่างกันยังไง")
+                || clean.contains("ช่วยสอน")
+                || clean.contains("อยากเรียน")
+                || clean.contains("ขอคำใบ้")
+                || clean.contains("ใบ้หน่อย")
+                || clean.contains("ใบ้เพิ่ม")
+                || clean.contains("ขอดูตัวอย่าง")
+                || clean.contains("ยกตัวอย่าง")
+                || clean.contains("สรุป")
+                || clean.contains("เรียนตามสไลด์")
+                || clean.contains("ไม่เข้าใจ")
+                || clean.contains("งง")
+                || clean.contains("ทำอะไรได้บ้าง")
+                || clean.length() <= 14;
+    }
+
+    private String toChapterKey(String chapterLabel) {
+        String mapped = normalizeTopicKey(chapterLabel);
+        return mapped != null ? mapped : "lesson-general";
+    }
+
+    private String normalizeTopicKey(String rawTopic) {
+        if (rawTopic == null || rawTopic.isBlank()) return null;
+        String lower = rawTopic.trim().toLowerCase();
+        if (lower.contains("ตรีโกณ") || lower.contains("trigon")) return "trigonometry";
+        if (lower.contains("กำลังสอง") || lower.contains("quadratic")) return "quadratic-equations";
+        if (lower.contains("ยกกำลัง") || lower.contains("exponent")) return "exponents";
+        if (lower.contains("ลำดับ") || lower.contains("อนุกรม") || lower.contains("sequence")) return "sequences";
+        if (lower.contains("เศษส่วน")) return "fractions";
+        if (lower.contains("ร้อยละ") || lower.contains("เปอร์เซ็นต์")) return "percentages";
+        if (lower.contains("คูณ")) return "multiplication";
+        if (lower.contains("หาร")) return "division";
+        if (lower.contains("สมการ")) return "linear-equations";
+        if (lower.contains("เรขาคณิต") || lower.contains("สามเหลี่ยม")) return "geometry";
+        if (lower.contains("น่าจะเป็น")) return "probability";
+        if (lower.contains("สถิติ")) return "statistics";
+        if (lower.contains("ลอการิทึม")) return "logarithms";
+        // คงสระและวรรณยุกต์ภาษาไทย (\p{M}) ไว้ครบถ้วน ไม่ตัดสระหาย
+        String cleaned = lower.replaceAll("[\\s]+", "-").replaceAll("[^\\p{L}\\p{M}\\p{N}-]", "");
+        if (cleaned.length() < 2) return null;
+        return "lesson-" + cleaned.substring(0, Math.min(60, cleaned.length()));
+    }
+
+    public record ChapterTopic(String key, String label) {}
+
+    private ImageAttachment parseImageAttachment(String imageBase64) {
+        if (imageBase64 == null || imageBase64.isBlank()) return null;
+        if (imageBase64.length() > MAX_IMAGE_BASE64_LENGTH) {
+            throw new ResponseStatusException(HttpStatus.PAYLOAD_TOO_LARGE, "รูปภาพขนาดใหญ่เกิน 4 MB กรุณาย่อรูปแล้วลองใหม่");
+        }
+        Matcher m = DATA_URL_PATTERN.matcher(imageBase64.trim());
+        if (!m.matches()) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "รูปภาพรองรับเฉพาะไฟล์ JPG, PNG หรือ WebP");
+        }
+        String mime = "image/jpg".equals(m.group(1)) ? "image/jpeg" : m.group(1);
+        String base64 = m.group(2).replaceAll("\\s+", "");
+        return new ImageAttachment(mime, base64);
+    }
+
+    private boolean isConceptualFaqCandidate(String text) {
+        if (text == null) return false;
+        String clean = text.trim();
+        if (clean.length() < 8 || clean.length() > 140) return false;
+        return clean.contains("คืออะไร") || clean.contains("ต่างกันอย่างไร") || clean.contains("อธิบาย")
+                || clean.contains("อยากเรียน") || clean.contains("ขอตัวอย่าง") || clean.contains("หมายถึงอะไร");
+    }
+
+    private String normalizeFaqQuestion(String text) {
+        return text == null ? "" : text.trim().toLowerCase().replaceAll("\\s+", " ");
+    }
+
+    private String digest(String value) {
+        try {
+            byte[] hash = MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8));
+            return HexFormat.of().formatHex(hash);
+        } catch (NoSuchAlgorithmException impossible) {
+            throw new IllegalStateException("SHA-256 is unavailable", impossible);
+        }
+    }
+
+    private List<CourseMaterial> getReferenceMaterials(Classroom classroom) {
+        if (classroom == null) return List.of();
+        return materialRepository.findByClassroomId(classroom.getId());
+    }
+
+    private List<CourseMaterial> findRelevantMaterials(List<CourseMaterial> materials, String query) {
+        if (materials.isEmpty()) return List.of();
+        List<CourseMaterial> ordered = materials.stream()
+                .sorted(Comparator.comparing((CourseMaterial m) -> m.getFileName() == null ? "" : m.getFileName())
+                        .thenComparingInt(CourseMaterial::getPageNumber))
+                .toList();
+
+        // หากนักเรียนขอเรียนตามสไลด์/เอกสารที่ครูอัปโหลด หรือถามภาพรวมเนื้อหา ให้ส่งเนื้อหาสไลด์ต้นเรื่องให้ AI ทันที
+        if (isSlideOrDocumentQuery(query)) {
+            return ordered.stream().limit(MAX_RELEVANT_MATERIALS).toList();
+        }
+
+        String requestedTopic = isTrigonometryQuery(query) ? "ตรีโกณมิติ" : extractRequestedTopic(query);
+        if (requestedTopic != null) {
+            List<CourseMaterial> topicMatches = ordered.stream()
+                    .filter(material -> matchesRequestedTopic(material, requestedTopic))
+                    .limit(MAX_RELEVANT_MATERIALS)
+                    .toList();
+            if (!topicMatches.isEmpty()) {
+                return topicMatches;
+            }
+        }
+
+        List<Double> queryVector = geminiService.generateEmbedding(query);
+        record ScoredMaterial(CourseMaterial material, double score) {}
+        List<ScoredMaterial> scored = new ArrayList<>();
+        if (!queryVector.isEmpty()) {
+            for (CourseMaterial material : ordered) {
+                List<Double> documentVector = getCachedEmbedding(material);
+                if (documentVector.isEmpty()) continue;
+                double score = cosineSimilarity(queryVector, documentVector);
+                if (score >= MIN_MATERIAL_RELEVANCE) scored.add(new ScoredMaterial(material, score));
+            }
+        }
+
+        if (!scored.isEmpty()) {
+            return scored.stream()
+                    .sorted((left, right) -> Double.compare(right.score(), left.score()))
+                    .limit(MAX_RELEVANT_MATERIALS)
+                    .map(ScoredMaterial::material)
+                    .toList();
+        }
+
+        // Fallback: หากไฟล์เป็นสไลด์ภาพล้วน (ไม่มี embedding) หรือคำถามกว้าง ๆ ให้ดึงหน้าแรก ๆ ของเอกสารครูเป็นบริบทเสมอ
+        return ordered.stream().limit(MAX_RELEVANT_MATERIALS).toList();
+    }
+
+    private boolean isSlideOrDocumentQuery(String query) {
+        if (query == null || query.isBlank()) return true;
+        String lower = query.toLowerCase();
+        return lower.contains("สไลด์") || lower.contains("slide") || lower.contains("เอกสาร")
+                || lower.contains("ไฟล์") || lower.contains("pdf") || lower.contains("ชีท")
+                || lower.contains("อาจารย์") || lower.contains("ที่ครู") || lower.contains("สอนวันนี้")
+                || lower.contains("เนื้อหา") || lower.contains("บทเรียน") || lower.contains("สรุปให้");
+    }
+
+    private List<Double> getCachedEmbedding(CourseMaterial material) {
+        if (material.getId() == null || material.getEmbeddingJson() == null || material.getEmbeddingJson().isBlank()) {
+            return List.of();
+        }
+        List<Double> cached = parsedEmbeddingCache.get(material.getId());
+        if (cached != null) return cached;
+        try {
+            List<Double> parsed = List.copyOf(objectMapper.readValue(
+                    material.getEmbeddingJson(), new TypeReference<List<Double>>() {}));
+            if (parsedEmbeddingCache.size() >= MAX_CACHED_EMBEDDINGS) {
+                parsedEmbeddingCache.clear();
+            }
+            parsedEmbeddingCache.put(material.getId(), parsed);
+            return parsed;
+        } catch (Exception ignored) {
+            return List.of();
+        }
+    }
+
+    private String extractRequestedTopic(String query) {
+        if (query == null || query.isBlank()) return null;
+        Matcher matcher = TOPIC_EXTRACT_PATTERN.matcher(query);
+        if (!matcher.find()) return null;
+        String topic = TOPIC_POLITE_TAIL.matcher(matcher.group(1)).replaceAll("");
+        topic = TOPIC_PUNCT_TAIL.matcher(topic).replaceAll("").trim();
+        return topic.length() < 2 ? null : topic;
+    }
+
+    private boolean matchesRequestedTopic(CourseMaterial material, String topic) {
+        String normalizedTopic = normalizeTopic(topic);
+        String documentText = normalizeTopic(
+                (material.getFileName() == null ? "" : material.getFileName()) + " "
+                        + (material.getContentChunk() == null ? "" : material.getContentChunk()));
+        if (documentText.contains(normalizedTopic)) return true;
+        if (normalizedTopic.contains("ตรีโกณมิติ") || normalizedTopic.contains("trigonometry")) {
+            return containsAny(documentText, "ตรีโกณมิติ", "trigonometry", "ไซน์", "โคไซน์", "แทนเจนต์", "sin", "cos", "tan");
+        }
+        if (normalizedTopic.contains("คูณ") || normalizedTopic.contains("multiplication")) {
+            return containsAny(documentText, "คูณ", "multiplication", "×");
+        }
+        return false;
+    }
+
+    private boolean isTrigonometryQuery(String query) {
+        if (query == null || query.isBlank()) return false;
+        String normalized = query.toLowerCase();
+        return normalized.contains("ตรีโกณ") || normalized.contains("trigon")
+                || normalized.contains("ไซน์") || normalized.contains("โคไซน์") || normalized.contains("แทนเจนต์")
+                || TRIG_WORD_PATTERN.matcher(query).find();
+    }
+
+    private String normalizeTopic(String text) {
+        if (text == null) return "";
+        return TOPIC_NORM_THAI.matcher(TOPIC_NORM_PUNCT.matcher(text.toLowerCase()).replaceAll("")).replaceAll("");
+    }
+
+    private boolean containsAny(String text, String... terms) {
+        for (String term : terms) {
+            if (text.contains(normalizeTopic(term))) return true;
+        }
+        return false;
+    }
+
+    private double cosineSimilarity(List<Double> first, List<Double> second) {
+        if (first.isEmpty() || first.size() != second.size()) return 0.0;
+        double dot = 0.0, firstNorm = 0.0, secondNorm = 0.0;
+        for (int i = 0; i < first.size(); i++) {
+            double a = first.get(i), b = second.get(i);
+            dot += a * b; firstNorm += a * a; secondNorm += b * b;
+        }
+        return (firstNorm == 0.0 || secondNorm == 0.0) ? 0.0 : dot / (Math.sqrt(firstNorm) * Math.sqrt(secondNorm));
+    }
+
+    private String buildReferenceContext(List<CourseMaterial> materials, List<CourseMaterial> allMaterials) {
+        if (allMaterials == null || allMaterials.isEmpty()) {
+            return "ขณะนี้ครูยังไม่ได้อัปโหลดไฟล์สไลด์หรือเอกสาร PDF เพิ่มเติมในห้องเรียนนี้ — ห้ามปฏิเสธการสอนหรือหยุดตอบเพียงเพราะยังไม่มีไฟล์! "
+                    + "หากนักเรียนกดขอสรุปสไลด์/เอกสาร ขอโจทย์ฝึกหัด หรือขอติว ให้แจ้งสั้น ๆ อย่างเป็นกันเองเพียง 1 ประโยคว่าตอนนี้ยังไม่มีไฟล์สไลด์แนบในห้อง แต่พี่ LZ ช่วยปูพื้นฐานจากเนื้อหาวิชานี้ให้ได้เลย "
+                    + "แล้วเริ่มสอน Step 1 ตามชื่อรายวิชา ระดับชั้น ขอบเขตบทเรียน และหลักสูตรแกนกลางทันที";
+        }
+        List<String> fileNames = allMaterials.stream()
+                .map(CourseMaterial::getFileName)
+                .filter(name -> name != null && !name.isBlank())
+                .distinct()
+                .toList();
+        StringBuilder context = new StringBuilder();
+        if (!fileNames.isEmpty()) {
+            context.append("เอกสาร/สไลด์ประกอบการสอนที่ครูอัปโหลดไว้ในห้องเรียนนี้ (ให้ใช้เนื้อหาจากเอกสารเหล่านี้และไฟล์ PDF ที่แนบมาสอนนักเรียนได้ทันที ห้ามบอกว่าไม่เห็นสไลด์): ")
+                    .append(String.join(", ", fileNames))
+                    .append("\n\n");
+        }
+        for (CourseMaterial material : materials) {
+            if (context.length() >= MAX_REFERENCE_LENGTH) break;
+            String chunk = material.getContentChunk();
+            if (chunk == null || chunk.isBlank()) continue;
+            String fileTag = material.getFileName() == null ? "เอกสารประกอบวิชา" : material.getFileName();
+            String label = "[" + fileTag + " · หน้า " + material.getPageNumber() + "]\n";
+            int remaining = MAX_REFERENCE_LENGTH - context.length() - label.length();
+            if (remaining <= 0) break;
+            context.append(label).append(chunk, 0, Math.min(chunk.length(), remaining)).append("\n\n");
+        }
+        return context.toString().trim();
+    }
+
+    private Map<String, Integer> parseProgress(String json) {
+        if (json == null || json.isBlank()) return Map.of();
+        try { return objectMapper.readValue(json, new TypeReference<Map<String, Integer>>() {}); }
+        catch (Exception ignored) { return Map.of(); }
+    }
+
+    private List<String> parseStringList(String json) {
+        if (json == null || json.isBlank()) return List.of();
+        try { return objectMapper.readValue(json, new TypeReference<List<String>>() {}); }
+        catch (Exception ignored) { return List.of(); }
+    }
+
+    private List<Map<String, Object>> parseHintList(String json) {
+        if (json == null || json.isBlank()) return List.of();
+        try { return objectMapper.readValue(json, new TypeReference<List<Map<String, Object>>>() {}); }
+        catch (Exception ignored) { return List.of(); }
+    }
+
+    private Classroom requireAuthorizedClassroom(UserAccount user, Long classroomId) {
+        if (classroomId == null) {
+            if ("STUDENT".equalsIgnoreCase(user.getRole())) {
+                throw new ResponseStatusException(HttpStatus.FORBIDDEN, "กรุณาเลือกห้องเรียนก่อนเริ่มสนทนา");
+            }
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "กรุณาเลือกห้องเรียนก่อนใช้งาน");
+        }
+        Classroom classroom = classroomRepository.findById(classroomId)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "ไม่พบห้องเรียนที่เลือก"));
+        if ("STUDENT".equalsIgnoreCase(user.getRole())) {
+            if (!classroomStudentRepository.existsByClassroomIdAndStudentId(classroom.getId(), user.getId())) {
+                throw new ResponseStatusException(HttpStatus.FORBIDDEN,
+                        "คุณยังไม่ได้ถูกเพิ่มเข้าห้องเรียนนี้ กรุณารอครูเพิ่มเข้าห้องเรียนก่อนเริ่มสนทนา");
+            }
+        } else {
+            authService.verifyClassroomAccess(user, classroom);
+        }
+        return classroom;
+    }
+
+    private String buildPseudonymizedStudentRef(UserAccount user, String fallbackName) {
+        if (user != null && user.getId() != null) {
+            return "STU-" + (1000L + user.getId());
+        }
+        String basis = fallbackName == null || fallbackName.isBlank() ? "learner" : fallbackName;
+        return "STU-" + digest(basis).substring(0, 6).toUpperCase();
+    }
+
+    private AiPersona activePersona(Classroom classroom) {
+        if (classroom == null) return personaRepository.findFirstByActiveTrueOrderByIdAsc().orElse(null);
+        return personaRepository.findFirstByClassroomIdAndActiveTrueOrderByIdAsc(classroom.getId())
+                .or(() -> personaRepository.findFirstByClassroomIsNullAndActiveTrueOrderByIdAsc()).orElse(null);
+    }
+
+    public record QuickQuizData(String question, List<String> options, int correctIndex) {}
+    private record ImageAttachment(String mimeType, String base64Data) {}
+    private record ParsedMeta(String cleanReply, String topic, int masteryDelta, int hintLevel,
+                              boolean selfSolved, String aiRiskFlag, String aiRiskNote,
+                              QuickQuizData quickQuiz, List<String> suggestedActions) {}
+    private record PreparedChat(
+            UserAccount user, Classroom classroom, String subject, int scaffoldingLevel, String personaKey,
+            String studentName, String studentGrade, String latestUserText, boolean hasImage,
+            boolean pastedThisTurn, int turnTabSwitchCount, String learningMode, int comboStreak,
+            BehaviorRiskService.RiskAssessment risk,
+            boolean faqEligible, String faqHash, String cachedFaqReply,
+            String systemPrompt, List<Object> contents) {}
+
+    public record ChatRequest(
+            List<ChatTurn> messages,
+            Long classroomId,
+            String studentInterests,
+            String studentName,
+            String studentGradeLevel,
+            int understandingProgress,
+            Boolean pastedThisTurn,
+            Integer pastedCharsThisTurn,
+            Integer turnEditCount,
+            Integer turnDurationSeconds,
+            Integer turnTabSwitchCount,
+            Integer turnAwaySeconds,
+            Integer cumulativePasteCount,
+            Integer cumulativeEditCount,
+            String imageBase64,
+            String learningMode,
+            Integer bossRound,
+            Integer comboStreak) {
+        public ChatRequest(
+                List<ChatTurn> messages, Long classroomId, String studentInterests,
+                String studentName, String studentGradeLevel, int understandingProgress,
+                Boolean pastedThisTurn, Integer pastedCharsThisTurn, Integer turnEditCount,
+                Integer turnDurationSeconds, Integer turnTabSwitchCount, Integer turnAwaySeconds,
+                Integer cumulativePasteCount, Integer cumulativeEditCount, String imageBase64) {
+            this(messages, classroomId, studentInterests, studentName, studentGradeLevel, understandingProgress,
+                    pastedThisTurn, pastedCharsThisTurn, turnEditCount, turnDurationSeconds, turnTabSwitchCount,
+                    turnAwaySeconds, cumulativePasteCount, cumulativeEditCount, imageBase64, null, null, null);
+        }
+    }
+    public record ChatTurn(String role, String content) {}
+}
