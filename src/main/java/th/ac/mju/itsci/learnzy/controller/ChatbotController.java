@@ -864,7 +864,8 @@ public class ChatbotController {
             if (prepared.turnTabSwitchCount() > 0) {
                 activity.setTabSwitchCount(activity.getTabSwitchCount() + prepared.turnTabSwitchCount());
             }
-            if (parsed.hintLevel() > 0 || finalRisk.hintRequested()) {
+            if (finalRisk.hintRequested()
+                    || (parsed.hintLevel() > 0 && (askingOnly || parsed.masteryDelta() < 0))) {
                 int level = parsed.hintLevel() > 0 ? parsed.hintLevel() : prepared.scaffoldingLevel();
                 activity.setHintRequestCount(activity.getHintRequestCount() + 1);
                 List<Map<String, Object>> hints = new ArrayList<>(parseHintList(activity.getHintSequenceJson()));
@@ -878,10 +879,11 @@ public class ChatbotController {
                 } catch (Exception ignored) { }
             }
 
-            // อัปเดตคะแนนความเสี่ยงแบบพลวัต (เพิ่มขึ้นเมื่อพบความเสี่ยง และค่อย ๆ ลดลงเมื่อตั้งใจคิดแก้โจทย์เอง)
+            // อัปเดตคะแนนความเสี่ยงแบบพลวัต (ลดความเสี่ยงเฉพาะรอบที่ผู้เรียนพิมพ์คิดตอบเอง ไม่ลดจากการกดขอคำอธิบายหรือกดควิซ)
             int prevRiskScore = activity.getRiskScore();
+            boolean eligibleForRiskDecay = honestTurn && !askingOnly && !isQuickQuizAnswer;
             int nextRiskScore = behaviorRiskService.updateDynamicRiskScore(
-                    prevRiskScore, finalRisk.riskScore(), honestTurn, effectiveSelfSolved,
+                    prevRiskScore, finalRisk.riskScore(), eligibleForRiskDecay, effectiveSelfSolved,
                     effectiveDelta, prepared.latestUserText().length(),
                     dishonestPaste, prepared.turnTabSwitchCount());
             liveActivityRiskScore = nextRiskScore;
@@ -1212,6 +1214,18 @@ public class ChatbotController {
             }
         }
 
+        // 4. หาก AI ระบุชื่อบทเรียนหลักชัดเจน (ไม่ใช่คำกว้าง ๆ) ให้ใช้ชื่อบทนั้นแทนการยุบทุกเรื่องเป็นชื่อวิชาเดียว
+        if (parsedTopic != null) {
+            String cleanTopic = parsedTopic.trim().replaceAll("\\s+", " ");
+            if (cleanTopic.length() >= 2 && cleanTopic.length() <= 48
+                    && !cleanTopic.matches("(?i)^(?:ทั่วไป|บทเรียนหลัก|ทักทาย|คำถามทั่วไป|general|other|none)$")) {
+                String candidateKey = toChapterKey(cleanTopic);
+                if (isTopicAllowedForClassroom(candidateKey, classroom)) {
+                    return new ChapterTopic(candidateKey, cleanTopic);
+                }
+            }
+        }
+
         return new ChapterTopic(toChapterKey(subject), subject);
     }
 
@@ -1355,9 +1369,10 @@ public class ChatbotController {
     public boolean isPureExplanationOrHintRequest(String userText) {
         if (userText == null || userText.isBlank()) return true;
         String clean = userText.trim().toLowerCase();
-        // คำขอโจทย์ฝึกหัดหรือคำถามทดสอบยังไม่ใช่การตอบคำถามของนักเรียน (ห้ามเพิ่ม progress ล่วงหน้า)
+        // คำขอโจทย์ฝึกหัด คำถามทดสอบ หรือกดปุ่มข้ามไป Step ถัดไป ยังไม่ใช่การตอบคำถามของนักเรียน
         if (clean.contains("ขอโจทย์") || clean.contains("ขอแบบฝึกหัด")
-                || clean.contains("ตั้งคำถามทดสอบ") || clean.contains("ทดสอบความเข้าใจ")) {
+                || clean.contains("ตั้งคำถามทดสอบ") || clean.contains("ทดสอบความเข้าใจ")
+                || clean.contains("ไป step ถัดไป")) {
             return true;
         }
         // หากมีร่องรอยการตอบหรือแสดงวิธีคิด (เช่น สมการ ตัวเลขผลลัพธ์ หรือคำอธิบายเหตุผล) ไม่ถือว่าเป็นการถามเฉย ๆ
@@ -1392,7 +1407,7 @@ public class ChatbotController {
                 || clean.contains("ไม่เข้าใจ")
                 || clean.contains("งง")
                 || clean.contains("ทำอะไรได้บ้าง")
-                || clean.length() <= 14;
+                || clean.matches("^(?:สวัสดี|หวัดดี|ดี|โอเค|ok|okay|ครับ|ค่ะ|จ้า|ขอบคุณ|เข้าใจแล้ว|ไปต่อ|เริ่มเลย|พร้อมแล้ว|hi|hello)[!?.\\sครับค่ะนะคะจ้า]*$");
     }
 
     private String toChapterKey(String chapterLabel) {

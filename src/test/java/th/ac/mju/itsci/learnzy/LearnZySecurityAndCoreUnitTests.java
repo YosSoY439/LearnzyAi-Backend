@@ -452,10 +452,29 @@ class LearnZySecurityAndCoreUnitTests {
                 mock(RateLimitService.class),
                 mock(AuthService.class),
                 objectMapper);
-        // Interest metaphor ("เสียงดนตรี") in IT class must never map to Physics "คลื่นและเสียง"
+        // Specific AI topic is preserved (not collapsed into generic subject name), and never hijacked by "เสียง" into Physics
         var resolved = controller.resolveChapterTopic("การประมวลผลข้อมูล", "จัดหมวดหมู่เสียงโน้ตดนตรี", itRoom, Map.of());
         assertNotEquals("lesson-คลื่นและเสียง", resolved.key());
-        assertEquals("lesson-เทคโนโลยีสารสนเทศ", resolved.key());
+        assertEquals("lesson-การประมวลผลข้อมูล", resolved.key());
+        // Blank topic still falls back to subject name (never Physics)
+        var fallback = controller.resolveChapterTopic("", "จัดหมวดหมู่เสียงโน้ตดนตรี", itRoom, Map.of());
+        assertEquals("lesson-เทคโนโลยีสารสนเทศ", fallback.key());
+
+        // Short real answers count as attempts (not skipped as askingOnly), while greetings/next-step stay askingOnly
+        assertFalse(controller.isPureExplanationOrHintRequest("Field"));
+        assertFalse(controller.isPureExplanationOrHintRequest("One-to-Many"));
+        assertFalse(controller.isPureExplanationOrHintRequest("ผิดครับ"));
+        assertTrue(controller.isPureExplanationOrHintRequest("สวัสดีครับ"));
+        assertTrue(controller.isPureExplanationOrHintRequest("เข้าใจแล้ว ไป Step ถัดไปได้เลย"));
+
+        // Tiny symbol/option paste (< 12 chars) is not flagged as cheating; longer paste still is
+        BehaviorRiskService riskService = new BehaviorRiskService();
+        var tinyPaste = riskService.evaluateTurn(new BehaviorRiskService.TurnTelemetry(
+                "ก. >=", true, 5, 1, 3, 0, 0, 1, 5, List.of(), List.of()));
+        assertEquals(0, tinyPaste.riskScore());
+        var longerPaste = riskService.evaluateTurn(new BehaviorRiskService.TurnTelemetry(
+                "คำตอบที่คัดลอกมาจากข้างนอกยาวพอสมควร", true, 35, 1, 2, 0, 0, 1, 5, List.of(), List.of()));
+        assertTrue(longerPaste.riskScore() >= 38);
     }
 
     private static UserAccount user(Long id, String role, String school) {

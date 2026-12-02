@@ -38,11 +38,11 @@ public class BehaviorRiskService {
         boolean fromTeacherMaterial = isTextFromTeacherMaterial(text, telemetry.teacherMaterialChunks());
         int pastedChars = telemetry.pastedCharsThisTurn();
 
-        // 1. วางข้อความ (แยกกรณีวางโจทย์จากเอกสารครูออกจากวางคำตอบ และดูขนาดข้อความที่วาง)
+        // 1. วางข้อความ (แยกกรณีวางโจทย์จากเอกสารครูออกจากวางคำตอบ และยกเว้นการวางสั้นมาก < 12 ตัวอักษร เช่น สัญลักษณ์/ช้อยส์สั้น)
         if (telemetry.pastedThisTurn()) {
-            if (fromTeacherMaterial) {
-                // นักเรียนคัดลอกโจทย์จากเอกสารการสอนของครูมาวางเพื่อถาม — ไม่นับเป็นการโกง
-            } else if (pastedChars > 0 && pastedChars < 20 && text.length() < 40) {
+            if (fromTeacherMaterial || (pastedChars > 0 && pastedChars < 12 && text.length() < 25)) {
+                // นักเรียนคัดลอกโจทย์จากเอกสารครู หรือวางสัญลักษณ์/ตัวเลือกสั้นมาก — ไม่นับเป็นความเสี่ยง
+            } else if (pastedChars >= 12 && pastedChars < 20 && text.length() < 40) {
                 score += 12;
                 reasons.add("พบการวางข้อความสั้น ๆ (" + pastedChars + " ตัวอักษร)");
             } else {
