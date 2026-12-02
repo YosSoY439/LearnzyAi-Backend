@@ -260,7 +260,7 @@ public class StudentEngagementController {
                 activity.setUpdatedAt(LocalDateTime.now());
                 activity = activityRepository.save(activity);
             }
-            result.add(activityView(activity, student));
+            result.add(activityView(activity, student, classroom));
         }
         if (!toSave.isEmpty()) {
             activityRepository.saveAll(toSave);
@@ -729,10 +729,14 @@ public class StudentEngagementController {
     private String trim(String value) { return value == null ? "" : value.trim(); }
 
     private Map<String, Object> activityView(StudentActivity activity) {
-        return activityView(activity, null);
+        return activityView(activity, null, null);
     }
 
     private Map<String, Object> activityView(StudentActivity activity, UserAccount student) {
+        return activityView(activity, student, null);
+    }
+
+    private Map<String, Object> activityView(StudentActivity activity, UserAccount student, Classroom classroom) {
         Map<String, Object> map = new HashMap<>();
         map.put("id", activity.getId());
         map.put("studentId", student != null ? student.getId() : activity.getStudentId());
@@ -759,7 +763,13 @@ public class StudentEngagementController {
         map.put("hintSequence", parseHintList(activity.getHintSequenceJson()));
         map.put("weaknessSummary", activity.getWeaknessSummary() == null ? "" : activity.getWeaknessSummary());
         map.put("updatedAt", activity.getUpdatedAt());
-        map.put("progressByTopic", parseProgress(activity.getProgressByTopicJson()));
+        Map<String, Integer> progressMap = parseProgress(activity.getProgressByTopicJson());
+        if (classroom != null && !progressMap.isEmpty()) {
+            progressMap = progressMap.entrySet().stream()
+                    .filter(e -> ChatbotController.isTopicAllowedForClassroom(e.getKey(), classroom))
+                    .collect(Collectors.toMap(Map.Entry::getKey, Map.Entry::getValue, (a, b) -> b));
+        }
+        map.put("progressByTopic", progressMap);
         return map;
     }
 

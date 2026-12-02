@@ -100,6 +100,9 @@ public class TeacherAnalyticsController {
         for (StudentActivity activity : activities) {
             Map<String, Integer> map = parseProgress(activity.getProgressByTopicJson());
             for (Map.Entry<String, Integer> entry : map.entrySet()) {
+                if (classroom != null && !ChatbotController.isTopicAllowedForClassroom(entry.getKey(), classroom)) {
+                    continue;
+                }
                 topicScores.computeIfAbsent(entry.getKey(), k -> new ArrayList<>()).add(entry.getValue());
             }
         }

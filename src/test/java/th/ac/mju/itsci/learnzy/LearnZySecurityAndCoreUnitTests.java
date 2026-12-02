@@ -426,6 +426,38 @@ class LearnZySecurityAndCoreUnitTests {
         assertEquals("คำถาม: คอลัมน์ในตารางเรียกว่าอะไร?", alreadyHasQuestion);
     }
 
+    @Test
+    void topicFilteringBlocksPhysicsChaptersInNonPhysicsRoomsAndAllowsInPhysics() {
+        Classroom itRoom = new Classroom();
+        itRoom.setSubjectName("เทคโนโลยีสารสนเทศ");
+        Classroom physicsRoom = new Classroom();
+        physicsRoom.setSubjectName("ฟิสิกส์");
+
+        assertFalse(ChatbotController.isTopicAllowedForClassroom("lesson-คลื่นและเสียง", itRoom));
+        assertTrue(ChatbotController.isTopicAllowedForClassroom("lesson-เทคโนโลยีสารสนเทศ", itRoom));
+        assertTrue(ChatbotController.isTopicAllowedForClassroom("lesson-คลื่นและเสียง", physicsRoom));
+
+        ChatbotController controller = new ChatbotController(
+                mock(ClassroomRepository.class),
+                mock(ClassroomStudentRepository.class),
+                mock(CourseMaterialRepository.class),
+                mock(GeminiService.class),
+                mock(MaterialIngestionService.class),
+                mock(AiPersonaRepository.class),
+                mock(FaqCacheEntryRepository.class),
+                mock(TutorChatMessageRepository.class),
+                mock(StudentActivityRepository.class),
+                mock(StudentGoalItemRepository.class),
+                mock(BehaviorRiskService.class),
+                mock(RateLimitService.class),
+                mock(AuthService.class),
+                objectMapper);
+        // Interest metaphor ("เสียงดนตรี") in IT class must never map to Physics "คลื่นและเสียง"
+        var resolved = controller.resolveChapterTopic("การประมวลผลข้อมูล", "จัดหมวดหมู่เสียงโน้ตดนตรี", itRoom, Map.of());
+        assertNotEquals("lesson-คลื่นและเสียง", resolved.key());
+        assertEquals("lesson-เทคโนโลยีสารสนเทศ", resolved.key());
+    }
+
     private static UserAccount user(Long id, String role, String school) {
         UserAccount u = new UserAccount();
         u.setId(id);

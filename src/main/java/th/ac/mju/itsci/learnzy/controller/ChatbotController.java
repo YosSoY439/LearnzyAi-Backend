@@ -486,7 +486,7 @@ public class ChatbotController {
                 && request.messages().size() == 1
                 && !risk.shouldPivotQuestion()
                 && isConceptualFaqCandidate(latestUserText);
-        String faqHash = faqEligible ? digest("v5-gamified-step:" + normalizeFaqQuestion(latestUserText)) : null;
+        String faqHash = faqEligible ? digest("v6-socratic-thinking:" + normalizeFaqQuestion(latestUserText)) : null;
         String cachedFaqReply = null;
         if (faqEligible) {
             Optional<FaqCacheEntry> cachedFaq = faqCacheRepository
@@ -674,8 +674,10 @@ public class ChatbotController {
                   * **ตรวจคำตอบของนักเรียนทุกครั้งก่อนขยับ Step (สำคัญสูงสุด):**
                     - หากนักเรียนตอบผิดหรือเข้าใจคลาดเคลื่อน (เช่น ตอบผิดกฎ ตอบผิดสูตร หรือคิดเลขผิด) **ห้ามข้ามไป Step ถัดไปเด็ดขาด!** ให้ชี้จุดที่คลาดเคลื่อนอย่างนุ่มนวลและชัดเจน อธิบายแก้ไขสั้น ๆ ที่ **Step เดิม** แล้วถามคำถามง่าย ๆ ให้นักเรียนลองตอบใหม่จนเข้าใจถูกก่อนจึงค่อยขยับขั้น
                     - หากนักเรียนกดข้ามหรือพิมพ์แค่ว่า "เข้าใจแล้ว ไป Step ถัดไป" โดยยังไม่ได้ตอบคำถาม ให้ตอบรับพอดี ๆ (เช่น "โอเคเลย งั้นเรามาต่อ Step ถัดไปกันนะ") **ห้ามชมว่าตอบถูก** และใส่ `masteryDelta: 0`
-                  * **คำถามเช็กความเข้าใจ & การค่อย ๆ ลดการจูงมือ (Gradual Fading):**
-                    - จบทุก Step ด้วย **คำถามเช็กความเข้าใจสั้น ๆ 1 ข้อที่ชวนคิดประยุกต์จริง** ห้ามถามซ้ำคำตอบที่เพิ่งเขียนตรง ๆ อยู่ด้านบน และให้สลับตั้งคำถามปลายเปิดที่นักเรียนต้องพิมพ์อธิบายเหตุผลหรือยกตัวอย่างเองอย่างน้อยครึ่งหนึ่งของรอบสอน (ไม่ส่ง quickQuiz ติดต่อกันทุก Step)
+                  * **คำถามชวนคิดวิเคราะห์ (Socratic Thinking) & การค่อย ๆ ลดการจูงมือ (Gradual Fading):**
+                    - เป้าหมายสูงสุดคือฝึกให้ผู้เรียน **คิดวิเคราะห์ อธิบายเหตุผลด้วยภาษาของตัวเอง เปรียบเทียบ หรือยกตัวอย่างประยุกต์เอง** ไม่ใช่แค่กดเลือกตัวเลือก
+                    - จบทุก Step ด้วย **คำถามปลายเปิดสั้น ๆ 1 ข้อที่กระตุ้นให้คิดจริง** เช่น *"ทำไมถึงต้องทำขั้นนี้ก่อน?"*, *"ลองยกตัวอย่างในชีวิตจริงสัก 1 อย่างได้ไหม?"*, *"ถ้าเงื่อนไขเปลี่ยนเป็น ... ผลจะเป็นอย่างไร?"* ห้ามถามซ้ำคำตอบที่เพิ่งเขียนตรง ๆ อยู่ด้านบน
+                    - หากผู้เรียนตอบสั้นเกินไปหรือเดาโดยไม่บอกเหตุผล ให้ชวนถามต่อว่า *"ทำไมน้องถึงคิดแบบนั้น ลองอธิบายเหตุผลสั้น ๆ เพิ่มอีกนิดได้ไหม?"* ก่อนขยับไปขั้นถัดไป
                     - ในโจทย์ข้อแรก สามารถช่วยทวนสูตรหรือโครงสร้างสมการได้ แต่ในโจทย์ข้อที่ 2, 3 หรือข้อที่ใช้สูตรเดิมซ้ำ **ห้ามตั้งสมการและแทนตัวเลขรอให้เด็กแค่คูณหารเลขทุกขั้น** ให้ถามนักเรียนก่อนว่า *"ข้อนี้คล้ายข้อก่อนหน้า ขั้นแรกต้องหาอะไรก่อน และใช้สูตรไหนดี?"* เพื่อให้นักเรียนฝึกคิดเลือกสูตรเองก่อน แล้วค่อยใบ้เพิ่มเมื่อนักเรียนติดขัด
                 - **กฎการสร้างโจทย์ฝึกหัดใหม่ที่หลากหลาย (Dynamic Exercise Generation — ไม่ยึดติดแค่โจทย์ในเอกสาร):**
                   * **ห้ามจำกัดโจทย์ฝึกหัดอยู่แค่ข้อที่มีในไฟล์ครู!** แม้ไฟล์ที่ครูแนบมาจะมีเพียงสไลด์เนื้อหา/สูตรโดยไม่มีใบงานหรือโจทย์เลย หรือยังไม่ได้แนบไฟล์ใด ๆ พี่ LZ สามารถ **คิดและสร้างโจทย์ฝึกหัดใหม่เองได้ทันที** จากหลักการ สูตร และขอบเขตบทเรียนที่ครูกำหนด
@@ -699,12 +701,13 @@ public class ChatbotController {
                   * กำลังตั้งคำถาม/โจทย์ให้นักเรียนลองคิดตอบ หรือมี quickQuiz → เน้นตัวช่วยคิด เช่น ["HINT","EXPLAIN_SIMPLER"] หรือ ["HINT","ANALOGY_EXAMPLE"] (ห้ามใส่ "NEXT_STEP" เมื่อนักเรียนยังไม่ตอบ)
                   * นักเรียนตอบผิด หรือกำลังให้คำใบ้/อธิบายซ้ำ → เลือก ["HINT","ANALOGY_EXAMPLE"] หรือ ["EXPLAIN_SIMPLER","HINT"] (ห้ามใส่ "NEXT_STEP")
                   * นักเรียนตอบถูกหรือทำโจทย์ข้อนั้นเสร็จแล้ว → เลือก ["PRACTICE_PROBLEM"] หรือ ["NEXT_STEP","PRACTICE_PROBLEM"]
-                - quickQuiz (การ์ดควิซกดตอบในแชต):
-                  * ใช้เมื่อคำถามเช็กความเข้าใจท้าย Step หรือคำถามดวลบอสเหมาะกับการเลือกตอบ 2-3 ตัวเลือก (เช่น เลือกกฎ, เลือกแนวคิด, เปรียบเทียบเพิ่มขึ้น/ลดลง) โดยให้สลับกับคำถามปลายเปิด ไม่ส่ง quickQuiz ติดต่อกันเกิน 2 Step
-                  * รูปแบบ JSON object: {"question":"คำถามสั้น ๆ","options":["ก. ตัวเลือกที่ 1","ข. ตัวเลือกที่ 2","ค. ตัวเลือกที่ 3"],"correctIndex":0} (correctIndex เป็นเลข 0-based ที่ถูกต้อง 100%%)
-                  * **คุณภาพตัวเลือก:** ห้ามสร้างตัวเลือกหลอกแบบผิดชัดหรือไร้สาระ (เช่น "ลบข้อมูลทิ้งทั้งหมดทันที") ทุกตัวเลือกหลอกต้องเป็นแนวคิดที่นักเรียนอาจสับสนได้จริง
+                - quickQuiz (การ์ดควิซกดตอบในแชต — ใช้เท่าที่จำเป็นจริง ๆ เท่านั้น):
+                  * **ค่าเริ่มต้นให้ใส่ `quickQuiz: null` เสมอ!** ให้เน้นคำถามปลายเปิดที่นักเรียนต้องพิมพ์คิดและอธิบายเหตุผลเองเป็นหลัก
+                  * อนุญาตให้ส่ง `quickQuiz` เฉพาะนาน ๆ ครั้งจริง ๆ เท่านั้น (ไม่เกิน 1 ครั้งต่อ 4-5 รอบสนทนา หรือตอนเริ่มบทใหม่เพื่อเช็กพื้นฐานสั้น ๆ) และ **ห้ามส่ง quickQuiz ติดต่อกัน 2 รอบเด็ดขาด**
+                  * หากส่ง quickQuiz ใช้รูปแบบ JSON object: {"question":"คำถามสั้น ๆ","options":["ก. ตัวเลือกที่ 1","ข. ตัวเลือกที่ 2","ค. ตัวเลือกที่ 3"],"correctIndex":0} (correctIndex เป็นเลข 0-based ที่ถูกต้อง 100%%)
+                  * **คุณภาพตัวเลือก:** ห้ามสร้างตัวเลือกหลอกแบบผิดชัดหรือไร้สาระ ทุกตัวเลือกหลอกต้องเป็นแนวคิดที่นักเรียนอาจสับสนได้จริง
                   * **รูปแบบข้อความเมื่อส่ง quickQuiz:** ห้ามพิมพ์คำถามหรือตัวเลือก ก. ข. ค. ซ้ำลงในเนื้อความหลัก และห้ามจบข้อความหลักด้วยเครื่องหมาย ":" เปล่า ๆ ให้จบด้วยประโยคชวนเลือกตอบสั้น ๆ เช่น "ลองเลือกคำตอบจากการ์ดด้านล่างดูนะครับ"
-                  * หากเป็นคำถามปลายเปิด โจทย์คำนวณ หรือคำถามให้ยกตัวอย่างเอง ให้ใส่ null และเขียนคำถามไว้ในเนื้อความหลักตามปกติ
+                  * ในรอบปกติที่ต้องการฝึกคิดวิเคราะห์ อธิบายเหตุผล คำนวณ หรือยกตัวอย่าง ให้ใส่ `quickQuiz: null` และเขียนคำถามปลายเปิดไว้ในเนื้อความหลักตามปกติ
                 - masteryDelta:
                   * ใส่ 0 เสมอหากนักเรียนแค่ถามให้อธิบาย ขอสรุป ขอตัวอย่าง หรือขอคำใบ้โดยยังไม่ได้ตอบ/อธิบายด้วยตนเอง (ห้ามเพิ่มคะแนนให้การถามเฉย ๆ)
                   * ใส่ 10 ถึง 18 เฉพาะเมื่อนักเรียนลองอธิบายหลักการ แสดงวิธีคิด หรือตอบคำถามได้ถูกต้องตามความสามารถจริง (ตอบถูกบางส่วนใส่ 10, อธิบายเหตุผลครบถ้วนหรือแก้โจทย์ถูกเองใส่ 15-18)
@@ -733,10 +736,13 @@ public class ChatbotController {
                 chapterDirective,
                 referenceContext);
 
+        boolean quickQuizAnswer = Boolean.TRUE.equals(request.quickQuizAnswer())
+                || latestUserText.startsWith("ตอบ:");
+
         return new PreparedChat(
                 user, classroom, subject, scaffoldingLevel, personaKey,
                 studentName, studentGrade, latestUserText, hasImage,
-                Boolean.TRUE.equals(request.pastedThisTurn()), turnTabSwitches,
+                Boolean.TRUE.equals(request.pastedThisTurn()), quickQuizAnswer, turnTabSwitches,
                 learningMode, comboStreak,
                 risk, faqEligible, faqHash, cachedFaqReply, systemPrompt, contents);
     }
@@ -817,10 +823,18 @@ public class ChatbotController {
         boolean dishonestPaste = prepared.pastedThisTurn() && !finalRisk.matchedTeacherMaterial();
         boolean honestTurn = !dishonestPaste && !finalRisk.shouldPivotQuestion();
         boolean askingOnly = isPureExplanationOrHintRequest(prepared.latestUserText());
+        boolean isQuickQuizAnswer = prepared.quickQuizAnswer();
         int effectiveDelta = 0;
         boolean effectiveSelfSolved = false;
         if (honestTurn && !askingOnly) {
-            if (parsed.selfSolved()) {
+            if (isQuickQuizAnswer) {
+                // การกดเลือกคำตอบควิซเพิ่มความคืบหน้าเพียงเล็กน้อย เพื่อกระตุ้นให้ผู้เรียนพิมพ์คิดอธิบายเอง
+                if (parsed.selfSolved() || parsed.masteryDelta() > 0) {
+                    effectiveDelta = 2;
+                } else if (parsed.masteryDelta() < 0) {
+                    effectiveDelta = Math.max(-6, parsed.masteryDelta());
+                }
+            } else if (parsed.selfSolved()) {
                 effectiveDelta = Math.max(12, Math.min(20, parsed.masteryDelta() > 0 ? parsed.masteryDelta() : 15));
                 effectiveSelfSolved = true;
             } else if (parsed.masteryDelta() > 0) {
@@ -919,10 +933,12 @@ public class ChatbotController {
             activity.setUpdatedAt(LocalDateTime.now());
             activityRepository.save(activity);
 
-            // อัปเดต XP ไอเทมเป้าหมายเฉพาะเมื่อตอบหรืออธิบายถูกต้องจริง (ไม่ใช้ comboStreak จาก client)
+            // อัปเดต XP ไอเทมเป้าหมายเฉพาะเมื่อตอบหรืออธิบายถูกต้องจริง (ควิซกดเลือกได้ XP น้อยมาก เพื่อเน้นการคิดเอง)
             if (honestTurn && !askingOnly && (effectiveSelfSolved || effectiveDelta > 0)) {
-                int bossBonus = "BOSS".equals(prepared.learningMode()) && effectiveSelfSolved ? 10 : 0;
-                goalUpdate = awardServerGoalXp(studentId, prepared.studentName(), roomId, 25 + bossBonus);
+                int xpGain = isQuickQuizAnswer
+                        ? 3
+                        : 25 + ("BOSS".equals(prepared.learningMode()) && effectiveSelfSolved ? 10 : 0);
+                goalUpdate = awardServerGoalXp(studentId, prepared.studentName(), roomId, xpGain, isQuickQuizAnswer);
             }
         }
 
@@ -968,7 +984,8 @@ public class ChatbotController {
         return activity;
     }
 
-    private Map<String, Object> awardServerGoalXp(Long studentId, String studentName, Long classroomId, int xpGain) {
+    private Map<String, Object> awardServerGoalXp(Long studentId, String studentName, Long classroomId,
+                                                  int xpGain, boolean quickQuizOnly) {
         Optional<StudentGoalItem> existing = studentId != null
                 ? goalItemRepository.findFirstByStudentIdAndClassroomId(studentId, classroomId)
                         .or(() -> goalItemRepository.findFirstByStudentNameAndClassroomId(studentName, classroomId)
@@ -984,7 +1001,9 @@ public class ChatbotController {
         if (studentId != null) item.setStudentId(studentId);
         int prevStage = item.getStage();
         item.setXp(item.getXp() + xpGain);
-        item.setHonestTurns(item.getHonestTurns() + 1);
+        if (!quickQuizOnly) {
+            item.setHonestTurns(item.getHonestTurns() + 1);
+        }
         int nextStage = 1;
         for (int i = 0; i < GOAL_STAGE_THRESHOLDS.length; i++) {
             if (item.getXp() >= GOAL_STAGE_THRESHOLDS[i]) nextStage = i + 1;
@@ -999,7 +1018,9 @@ public class ChatbotController {
                 "evolved", evolved,
                 "notice", evolved
                         ? "ยินดีด้วย! ไอเทมเป้าหมายวิวัฒนาการสู่ขั้นที่ " + nextStage + " แล้ว"
-                        : "+" + xpGain + " XP จากการคิดแก้โจทย์ด้วยตนเอง"
+                        : quickQuizOnly
+                                ? "+" + xpGain + " XP จากควิซสั้น (ลองพิมพ์อธิบายเหตุผลเองเพื่อรับ +25 XP!)"
+                                : "+" + xpGain + " XP จากการคิดแก้โจทย์ด้วยตนเอง"
         );
     }
 
@@ -1084,11 +1105,38 @@ public class ChatbotController {
         return new ParsedMeta(clean, topic, masteryDelta, hintLevel, selfSolved, aiRiskFlag, aiRiskNote, quickQuiz, suggestedActions);
     }
 
+    private static final Set<String> PHYSICS_BROAD_KEYS = Set.of(
+            "lesson-การเคลื่อนที่และแรง", "lesson-งานและพลังงาน",
+            "lesson-คลื่นและเสียง", "lesson-ไฟฟ้าและแม่เหล็ก");
+    private static final Set<String> MATH_BROAD_KEYS = Set.of(
+            "trigonometry", "sequences", "exponents", "logarithms",
+            "quadratic-equations", "linear-equations", "probability", "statistics");
+
+    public static boolean isTopicAllowedForClassroom(String topicKey, Classroom classroom) {
+        if (topicKey == null || topicKey.isBlank() || classroom == null) return true;
+        String subject = classroom.getSubjectName() == null ? "" : classroom.getSubjectName().toLowerCase();
+        String scope = classroom.getLessonScope() == null ? "" : classroom.getLessonScope().toLowerCase();
+        String label = topicKey.startsWith("lesson-")
+                ? topicKey.substring(7).replace("-", " ").toLowerCase()
+                : topicKey.toLowerCase();
+        if (!scope.isBlank() && scope.contains(label)) return true;
+        if (PHYSICS_BROAD_KEYS.contains(topicKey)) {
+            return subject.contains("ฟิสิกส์") || subject.contains("วิทย")
+                    || subject.contains("physics") || subject.contains("science");
+        }
+        if (MATH_BROAD_KEYS.contains(topicKey)) {
+            return subject.isBlank() || subject.contains("คณิต") || subject.contains("math")
+                    || subject.contains("สถิติ") || subject.contains("แคลคูลัส");
+        }
+        return true;
+    }
+
     public Map<String, Integer> consolidateProgressByChapter(Map<String, Integer> raw, Classroom classroom) {
         if (raw == null || raw.isEmpty()) return new LinkedHashMap<>();
         Map<String, Integer> consolidated = new LinkedHashMap<>();
         for (Map.Entry<String, Integer> entry : raw.entrySet()) {
             if (entry.getKey() == null || entry.getValue() == null) continue;
+            if (!isTopicAllowedForClassroom(entry.getKey(), classroom)) continue;
             String rawLabel = entry.getKey().startsWith("lesson-")
                     ? entry.getKey().substring(7).replace("-", " ")
                     : entry.getKey();
@@ -1144,8 +1192,11 @@ public class ChatbotController {
             return new ChapterTopic(toChapterKey(fallbackChapter), fallbackChapter);
         }
 
-        // 2. กรณีห้องเรียนไม่ได้กำหนด lessonScope ไว้ ให้จัดกลุ่มเป็นบทใหญ่มาตรฐาน (ไม่แตกเป็นหัวข้อย่อยละเอียด)
-        ChapterTopic broad = mapToBroadChapter(combined);
+        // 2. กรณีห้องเรียนไม่ได้กำหนด lessonScope ไว้ ให้จัดกลุ่มตามบทมาตรฐานของวิชานั้นเท่านั้น (กันคำเปรียบเทียบข้ามวิชา เช่น "เสียงดนตรี" ในวิชาไอทีไปติด "คลื่นและเสียง")
+        String broadSource = (parsedTopic != null && !parsedTopic.isBlank())
+                ? parsedTopic.toLowerCase()
+                : combined;
+        ChapterTopic broad = mapToBroadChapter(broadSource, subject);
         if (broad != null) {
             return broad;
         }
@@ -1228,42 +1279,52 @@ public class ChatbotController {
         return 0.0;
     }
 
-    private ChapterTopic mapToBroadChapter(String textLower) {
-        if (containsAnyRaw(textLower, "แรงเสียดทาน", "แรงเสยดทาน", "เสียดทาน", "เสยดทาน", "นิวตัน", "นวตน", "แรงลัพธ์", "แรงลพธ", "การเคลื่อนที่", "เคลอนท", "ความเร่ง", "กฎของนิวตัน", "กฎการเคลื่อนที่")) {
-            return new ChapterTopic(toChapterKey("การเคลื่อนที่และแรง"), "การเคลื่อนที่และแรง");
+    private ChapterTopic mapToBroadChapter(String textLower, String subjectName) {
+        String subject = subjectName == null ? "" : subjectName.toLowerCase();
+        boolean isPhysicsOrScience = subject.contains("ฟิสิกส์") || subject.contains("วิทย")
+                || subject.contains("physics") || subject.contains("science");
+        boolean isMath = subject.isBlank() || subject.contains("คณิต") || subject.contains("math")
+                || subject.contains("สถิติ") || subject.contains("แคลคูลัส");
+
+        if (isPhysicsOrScience) {
+            if (containsAnyRaw(textLower, "แรงเสียดทาน", "แรงเสยดทาน", "เสียดทาน", "เสยดทาน", "นิวตัน", "นวตน", "แรงลัพธ์", "แรงลพธ", "การเคลื่อนที่", "เคลอนท", "ความเร่ง", "กฎของนิวตัน", "กฎการเคลื่อนที่")) {
+                return new ChapterTopic(toChapterKey("การเคลื่อนที่และแรง"), "การเคลื่อนที่และแรง");
+            }
+            if (containsAnyRaw(textLower, "พลังงาน", "พลงงาน", "งานและพลังงาน", "อนุรักษ์พลังงาน")) {
+                return new ChapterTopic(toChapterKey("งานและพลังงาน"), "งานและพลังงาน");
+            }
+            if (containsAnyRaw(textLower, "คลื่น", "คลน", "ความถี่", "คลื่นเสียง", "อัตราเร็วเสียง", "เดซิเบล", "แอมพลิจูด")) {
+                return new ChapterTopic(toChapterKey("คลื่นและเสียง"), "คลื่นและเสียง");
+            }
+            if (containsAnyRaw(textLower, "ไฟฟ้า", "ไฟฟา", "แม่เหล็ก", "กฎของโอห์ม", "ความต้านทาน")) {
+                return new ChapterTopic(toChapterKey("ไฟฟ้าและแม่เหล็ก"), "ไฟฟ้าและแม่เหล็ก");
+            }
         }
-        if (containsAnyRaw(textLower, "พลังงาน", "พลงงาน", "งานและพลังงาน", "อนุรักษ์พลังงาน")) {
-            return new ChapterTopic(toChapterKey("งานและพลังงาน"), "งานและพลังงาน");
-        }
-        if (containsAnyRaw(textLower, "คลื่น", "คลน", "ความถี่", "เสียง", "แอมพลิจูด")) {
-            return new ChapterTopic(toChapterKey("คลื่นและเสียง"), "คลื่นและเสียง");
-        }
-        if (containsAnyRaw(textLower, "ไฟฟ้า", "ไฟฟา", "แม่เหล็ก", "กฎของโอห์ม", "ความต้านทาน")) {
-            return new ChapterTopic(toChapterKey("ไฟฟ้าและแม่เหล็ก"), "ไฟฟ้าและแม่เหล็ก");
-        }
-        if (containsAnyRaw(textLower, "ตรีโกณ", "trigon", "ไซน์", "โคไซน์", "แทนเจนต์")) {
-            return new ChapterTopic("trigonometry", "ตรีโกณมิติ");
-        }
-        if (containsAnyRaw(textLower, "ลำดับ", "อนุกรม", "sequence", "series")) {
-            return new ChapterTopic("sequences", "ลำดับและอนุกรม");
-        }
-        if (containsAnyRaw(textLower, "ยกกำลัง", "เลขชี้กำลัง", "exponent")) {
-            return new ChapterTopic("exponents", "เลขยกกำลัง");
-        }
-        if (containsAnyRaw(textLower, "ลอการิทึม", "logarithm", "เอกซ์โพเนนเชียล")) {
-            return new ChapterTopic("logarithms", "ลอการิทึม");
-        }
-        if (containsAnyRaw(textLower, "กำลังสอง", "quadratic")) {
-            return new ChapterTopic("quadratic-equations", "สมการกำลังสอง");
-        }
-        if (containsAnyRaw(textLower, "สมการ", "equation")) {
-            return new ChapterTopic("linear-equations", "สมการ");
-        }
-        if (containsAnyRaw(textLower, "ความน่าจะเป็น", "probability")) {
-            return new ChapterTopic("probability", "ความน่าจะเป็น");
-        }
-        if (containsAnyRaw(textLower, "สถิติ", "ค่าเฉลี่ย", "มัธยฐาน", "ฐานนิยม")) {
-            return new ChapterTopic("statistics", "สถิติ");
+        if (isMath) {
+            if (containsAnyRaw(textLower, "ตรีโกณ", "trigon", "ไซน์", "โคไซน์", "แทนเจนต์")) {
+                return new ChapterTopic("trigonometry", "ตรีโกณมิติ");
+            }
+            if (containsAnyRaw(textLower, "ลำดับ", "อนุกรม", "sequence", "series")) {
+                return new ChapterTopic("sequences", "ลำดับและอนุกรม");
+            }
+            if (containsAnyRaw(textLower, "ยกกำลัง", "เลขชี้กำลัง", "exponent")) {
+                return new ChapterTopic("exponents", "เลขยกกำลัง");
+            }
+            if (containsAnyRaw(textLower, "ลอการิทึม", "logarithm", "เอกซ์โพเนนเชียล")) {
+                return new ChapterTopic("logarithms", "ลอการิทึม");
+            }
+            if (containsAnyRaw(textLower, "กำลังสอง", "quadratic")) {
+                return new ChapterTopic("quadratic-equations", "สมการกำลังสอง");
+            }
+            if (containsAnyRaw(textLower, "สมการ", "equation")) {
+                return new ChapterTopic("linear-equations", "สมการ");
+            }
+            if (containsAnyRaw(textLower, "ความน่าจะเป็น", "probability")) {
+                return new ChapterTopic("probability", "ความน่าจะเป็น");
+            }
+            if (containsAnyRaw(textLower, "สถิติ", "ค่าเฉลี่ย", "มัธยฐาน", "ฐานนิยม")) {
+                return new ChapterTopic("statistics", "สถิติ");
+            }
         }
         return null;
     }
@@ -1622,7 +1683,7 @@ public class ChatbotController {
     private record PreparedChat(
             UserAccount user, Classroom classroom, String subject, int scaffoldingLevel, String personaKey,
             String studentName, String studentGrade, String latestUserText, boolean hasImage,
-            boolean pastedThisTurn, int turnTabSwitchCount, String learningMode, int comboStreak,
+            boolean pastedThisTurn, boolean quickQuizAnswer, int turnTabSwitchCount, String learningMode, int comboStreak,
             BehaviorRiskService.RiskAssessment risk,
             boolean faqEligible, String faqHash, String cachedFaqReply,
             String systemPrompt, List<Object> contents) {}
@@ -1645,7 +1706,8 @@ public class ChatbotController {
             String imageBase64,
             String learningMode,
             Integer bossRound,
-            Integer comboStreak) {
+            Integer comboStreak,
+            Boolean quickQuizAnswer) {
         public ChatRequest(
                 List<ChatTurn> messages, Long classroomId, String studentInterests,
                 String studentName, String studentGradeLevel, int understandingProgress,
@@ -1654,7 +1716,18 @@ public class ChatbotController {
                 Integer cumulativePasteCount, Integer cumulativeEditCount, String imageBase64) {
             this(messages, classroomId, studentInterests, studentName, studentGradeLevel, understandingProgress,
                     pastedThisTurn, pastedCharsThisTurn, turnEditCount, turnDurationSeconds, turnTabSwitchCount,
-                    turnAwaySeconds, cumulativePasteCount, cumulativeEditCount, imageBase64, null, null, null);
+                    turnAwaySeconds, cumulativePasteCount, cumulativeEditCount, imageBase64, null, null, null, null);
+        }
+        public ChatRequest(
+                List<ChatTurn> messages, Long classroomId, String studentInterests,
+                String studentName, String studentGradeLevel, int understandingProgress,
+                Boolean pastedThisTurn, Integer pastedCharsThisTurn, Integer turnEditCount,
+                Integer turnDurationSeconds, Integer turnTabSwitchCount, Integer turnAwaySeconds,
+                Integer cumulativePasteCount, Integer cumulativeEditCount, String imageBase64,
+                String learningMode, Integer bossRound, Integer comboStreak) {
+            this(messages, classroomId, studentInterests, studentName, studentGradeLevel, understandingProgress,
+                    pastedThisTurn, pastedCharsThisTurn, turnEditCount, turnDurationSeconds, turnTabSwitchCount,
+                    turnAwaySeconds, cumulativePasteCount, cumulativeEditCount, imageBase64, learningMode, bossRound, comboStreak, null);
         }
     }
     public record ChatTurn(String role, String content) {}
