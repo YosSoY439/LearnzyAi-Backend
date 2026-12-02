@@ -22,11 +22,11 @@ services:
       - key: GEMINI_API_KEY
         sync: false
       - key: GEMINI_API_URL
-        value: https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent
+        value: https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent
       - key: GEMINI_FALLBACK_URL
-        value: https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-lite:generateContent
+        value: https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent
       - key: GEMINI_COMPLEX_URL
-        value: https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent
+        value: https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent
       - key: LEARNZY_AUTH_SECRET
         generateValue: true
       - key: LEARNZY_ADMIN_USERNAME
