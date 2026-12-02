@@ -202,8 +202,18 @@ public class StudentEngagementController {
         if (classroomId == null) {
             List<Long> roomIds = listAccessibleRoomIds(caller);
             if (roomIds.isEmpty()) return List.of();
-            return activityRepository.findByClassroomIdInOrderByUpdatedAtDesc(roomIds)
-                    .stream().map(activity -> activityView(activity, null)).toList();
+            List<StudentActivity> activities = activityRepository.findByClassroomIdInOrderByUpdatedAtDesc(roomIds);
+            List<Long> ids = activities.stream()
+                    .map(StudentActivity::getStudentId)
+                    .filter(id -> id != null)
+                    .distinct()
+                    .toList();
+            Map<Long, UserAccount> studentMap = ids.isEmpty() ? Map.of()
+                    : userAccountRepository.findAllById(ids).stream()
+                    .collect(Collectors.toMap(UserAccount::getId, u -> u, (a, b) -> a));
+            return activities.stream()
+                    .map(activity -> activityView(activity, activity.getStudentId() == null ? null : studentMap.get(activity.getStudentId())))
+                    .toList();
         }
         Classroom classroom = classroomRepository.findById(classroomId)
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "ไม่พบห้องเรียน"));
@@ -728,6 +738,7 @@ public class StudentEngagementController {
         map.put("studentId", student != null ? student.getId() : activity.getStudentId());
         map.put("studentCode", student == null || student.getStudentCode() == null ? "" : student.getStudentCode());
         map.put("interests", student == null || student.getInterests() == null ? "" : student.getInterests());
+        map.put("avatarData", student == null || student.getAvatarData() == null ? "" : student.getAvatarData());
         map.put("studentName", activity.getStudentName());
         map.put("classroomId", activity.getClassroomId() == null ? 0L : activity.getClassroomId());
         map.put("gradeLevel", trim(activity.getGradeLevel()));

@@ -405,6 +405,7 @@ public class TeacherStudentController {
                 student.getStudentCode() == null ? "" : student.getStudentCode(),
                 student.getGradeLevel() == null ? "" : student.getGradeLevel(),
                 student.getInterests() == null ? "" : student.getInterests(),
+                student.getAvatarData() == null ? "" : student.getAvatarData(),
                 student.isPasswordless(),
                 classroomIds
         );
@@ -413,7 +414,7 @@ public class TeacherStudentController {
     public record CreateStudentRequest(String displayName, String studentCode, String gradeLevel, String interests, Long classroomId) {}
     public record EnrollStudentRequest(Long studentId, String displayName, String studentCode, String gradeLevel, String interests) {}
     public record StudentItemView(Long id, String username, String displayName, String studentCode,
-                                  String gradeLevel, String interests, boolean passwordless, List<Long> classroomIds) {}
+                                  String gradeLevel, String interests, String avatarData, boolean passwordless, List<Long> classroomIds) {}
     public record JoinRequestItemView(Long id, Long classroomId, Long studentId, String studentName,
                                       String studentCode, String gradeLevel, String status, String requestedAt) {}
     public record ClassroomRosterResponse(Long classroomId, List<StudentItemView> enrolledStudents,
