@@ -260,7 +260,6 @@ public class ChatbotController {
             @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authHeader,
             @RequestBody(required = false) ChatRequest request) {
         UserAccount user = authService.requireUser(authHeader, "STUDENT", "TEACHER", "ADMIN");
-        PreparedChat prepared = prepareChat(user, request);
 
         SseEmitter emitter = new SseEmitter(120_000L);
         AtomicBoolean closed = new AtomicBoolean(false);
@@ -291,6 +290,8 @@ public class ChatbotController {
                 } finally {
                     emitterLock.unlock();
                 }
+                // รัน prepareChat (embedding/PDF refresh/DB lookup) บน virtual thread เพื่อให้ SSE connected ตอบกลับทันที
+                PreparedChat prepared = prepareChat(user, request);
                 if (prepared.cachedFaqReply() != null) {
                     Map<String, Object> result = finalizeAndPersistTurn(
                             prepared, prepared.cachedFaqReply(), "FAQ_CACHE", false, true);

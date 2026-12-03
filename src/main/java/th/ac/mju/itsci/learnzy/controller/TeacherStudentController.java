@@ -117,28 +117,28 @@ public class TeacherStudentController {
         List<ClassroomStudent> links = classroomStudentRepository.findByClassroomIdOrderByEnrolledAtDesc(classroomId);
         Set<Long> enrolledIds = links.stream().map(ClassroomStudent::getStudentId).collect(Collectors.toSet());
 
-        String targetSchool = classroom.getSchoolName() != null && !classroom.getSchoolName().isBlank()
-                ? classroom.getSchoolName() : caller.getSchoolName();
-        List<UserAccount> schoolStudents = listStudentsForSchool(targetSchool);
-        Map<Long, UserAccount> studentMap = schoolStudents.stream()
-                .collect(Collectors.toMap(UserAccount::getId, s -> s, (a, b) -> a));
+        List<UserAccountRepository.UserBasicView> schoolStudents =
+                userAccountRepository.findBasicByRoleOrderByDisplayNameAsc("STUDENT");
+        Map<Long, UserAccountRepository.UserBasicView> studentMap = schoolStudents.stream()
+                .collect(Collectors.toMap(UserAccountRepository.UserBasicView::getId, s -> s, (a, b) -> a));
 
-        Map<Long, List<Long>> enrollmentsByStudent = buildEnrollmentsMap(schoolStudents);
+        List<Long> allStudentIds = schoolStudents.stream().map(UserAccountRepository.UserBasicView::getId).toList();
+        Map<Long, List<Long>> enrollmentsByStudent = buildEnrollmentsMapByIds(allStudentIds);
         Map<Long, String> roomNameByClassroomId = buildRoomNameMap(enrollmentsByStudent);
 
         List<StudentItemView> enrolled = schoolStudents.stream()
                 .filter(s -> enrolledIds.contains(s.getId()))
-                .map(s -> toView(s, enrollmentsByStudent, roomNameByClassroomId))
+                .map(s -> toBasicView(s, enrollmentsByStudent, roomNameByClassroomId))
                 .toList();
         List<StudentItemView> available = schoolStudents.stream()
                 .filter(s -> !enrolledIds.contains(s.getId()))
-                .map(s -> toView(s, enrollmentsByStudent, roomNameByClassroomId))
+                .map(s -> toBasicView(s, enrollmentsByStudent, roomNameByClassroomId))
                 .toList();
         List<JoinRequestItemView> pendingRequests = joinRequestRepository
                 .findByClassroomIdAndStatusOrderByRequestedAtDesc(classroomId, "PENDING").stream()
                 .filter(req -> !enrolledIds.contains(req.getStudentId()))
                 .map(req -> {
-                    UserAccount student = studentMap.get(req.getStudentId());
+                    UserAccountRepository.UserBasicView student = studentMap.get(req.getStudentId());
                     if (student == null) return null;
                     return new JoinRequestItemView(
                             req.getId(),
@@ -441,13 +441,40 @@ public class TeacherStudentController {
     }
 
     private Map<Long, List<Long>> buildEnrollmentsMap(List<UserAccount> students) {
-        List<Long> ids = students.stream().map(UserAccount::getId).toList();
+        return buildEnrollmentsMapByIds(students.stream().map(UserAccount::getId).toList());
+    }
+
+    private Map<Long, List<Long>> buildEnrollmentsMapByIds(List<Long> ids) {
         if (ids.isEmpty()) return Map.of();
         return classroomStudentRepository.findByStudentIdIn(ids).stream()
                 .collect(Collectors.groupingBy(
                         ClassroomStudent::getStudentId,
                         Collectors.mapping(ClassroomStudent::getClassroomId, Collectors.toList())
                 ));
+    }
+
+    private StudentItemView toBasicView(UserAccountRepository.UserBasicView student,
+                                        Map<Long, List<Long>> enrollmentsByStudent,
+                                        Map<Long, String> roomNameByClassroomId) {
+        List<Long> classroomIds = enrollmentsByStudent.getOrDefault(student.getId(), List.of());
+        List<String> roomNames = classroomIds.stream()
+                .map(roomNameByClassroomId::get)
+                .filter(name -> name != null && !name.isBlank())
+                .distinct()
+                .sorted()
+                .toList();
+        return new StudentItemView(
+                student.getId(),
+                student.getUsername(),
+                student.getDisplayName(),
+                student.getStudentCode() == null ? "" : student.getStudentCode(),
+                student.getGradeLevel() == null ? "" : student.getGradeLevel(),
+                student.getInterests() == null ? "" : student.getInterests(),
+                "",
+                student.isPasswordless(),
+                classroomIds,
+                roomNames
+        );
     }
 
     private Map<Long, String> buildRoomNameMap(Map<Long, List<Long>> enrollmentsByStudent) {

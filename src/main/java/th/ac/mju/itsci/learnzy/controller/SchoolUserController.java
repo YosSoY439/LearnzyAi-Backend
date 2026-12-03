@@ -52,7 +52,8 @@ public class SchoolUserController {
                 .filter(r -> r.getOwnerTeacherId() != null)
                 .collect(Collectors.groupingBy(Classroom::getOwnerTeacherId, Collectors.counting()));
 
-        List<UserAccount> teacherAccounts = userAccountRepository.findByRoleOrderByDisplayNameAsc("TEACHER");
+        List<UserAccountRepository.UserBasicView> teacherAccounts =
+                userAccountRepository.findBasicByRoleOrderByDisplayNameAsc("TEACHER");
 
         List<TeacherView> teachers = teacherAccounts.stream()
                 .map(t -> new TeacherView(
@@ -64,9 +65,10 @@ public class SchoolUserController {
                 ))
                 .toList();
 
-        List<UserAccount> studentAccounts = userAccountRepository.findByRoleOrderByDisplayNameAsc("STUDENT");
+        List<UserAccountRepository.UserBasicView> studentAccounts =
+                userAccountRepository.findBasicByRoleOrderByDisplayNameAsc("STUDENT");
 
-        List<Long> studentIds = studentAccounts.stream().map(UserAccount::getId).toList();
+        List<Long> studentIds = studentAccounts.stream().map(UserAccountRepository.UserBasicView::getId).toList();
         Map<Long, Long> enrolledCountByStudent = studentIds.isEmpty()
                 ? Map.of()
                 : classroomStudentRepository.findByStudentIdIn(studentIds).stream()

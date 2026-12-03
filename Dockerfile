@@ -35,7 +35,7 @@ USER learnzy
 
 # Render/Railway injects PORT automatically; default to 8081 locally
 ENV PORT=8081
-ENV JAVA_OPTS="-XX:MaxRAMPercentage=75.0 -XX:+UseSerialGC"
+ENV JAVA_OPTS="-XX:MaxRAMPercentage=75.0 -XX:+UseSerialGC -Xss256k -Dspring.jmx.enabled=false"
 EXPOSE 8081
 
 ENTRYPOINT ["sh", "-c", "java $JAVA_OPTS -jar /app/app.jar"]
