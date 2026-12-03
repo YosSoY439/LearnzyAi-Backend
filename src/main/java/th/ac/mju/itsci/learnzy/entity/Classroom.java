@@ -66,6 +66,9 @@ public class Classroom {
     @Column(unique = true, length = 16)
     private String joinCode;
 
+    // true = ล็อกห้อง (ต้องให้ครูอนุมัติก่อนเข้า), false = เปิดอิสระ (ใครก็ได้ที่มีบัญชีเข้าเรียนได้ทันที)
+    private Boolean locked = Boolean.TRUE;
+
     private LocalDateTime createdAt = LocalDateTime.now();
 
     // --- Getters และ Setters ---
@@ -125,6 +128,10 @@ public class Classroom {
 
     public String getJoinCode() { return joinCode; }
     public void setJoinCode(String joinCode) { this.joinCode = joinCode; }
+
+    public boolean isLocked() { return !Boolean.FALSE.equals(locked); }
+    public Boolean rawLocked() { return locked; }
+    public void setLocked(Boolean locked) { this.locked = locked == null ? Boolean.TRUE : locked; }
 
     public LocalDateTime getCreatedAt() { return createdAt; }
     public void setCreatedAt(LocalDateTime createdAt) { this.createdAt = createdAt; }

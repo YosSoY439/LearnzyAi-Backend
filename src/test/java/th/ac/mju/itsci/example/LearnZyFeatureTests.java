@@ -1345,4 +1345,89 @@ class LearnZyFeatureTests {
                         schoolUserController.deleteTeacher(adminBearer, teacher.id());
                 }
         }
+
+        @Test
+        void studentPinSelfRegistrationUniquenessAndClassroomLockUnlockWork() {
+                String adminBearer = "Bearer " + authService.login("admin1", "1234").token();
+                String suffix = String.valueOf(System.currentTimeMillis());
+                String uniquePin = "PIN" + suffix.substring(suffix.length() - 6);
+                SchoolUserController.TeacherView teacher = schoolUserController.createTeacher(
+                                adminBearer,
+                                new SchoolUserController.CreateTeacherRequest("t_pin_" + suffix, "1234",
+                                                "ครูทดสอบล็อก-" + suffix, "โรงเรียนสาธิต LearnZy"));
+                String teacherBearer = "Bearer " + authService.login("t_pin_" + suffix, "1234").token();
+
+                Classroom openRoomReq = new Classroom();
+                openRoomReq.setSubjectName("วิทยาศาสตร์เปิดอิสระ");
+                openRoomReq.setGradeLevel("ม.4");
+                openRoomReq.setRoomName("ม.4/1");
+                openRoomReq.setPersonaTone("เป็นกันเอง ชวนคิด");
+                openRoomReq.setScaffoldingLevel(2);
+                openRoomReq.setLocked(false);
+                Classroom openRoom = teacherController.createClassroom(teacherBearer, openRoomReq);
+                assertFalse(openRoom.isLocked());
+
+                Classroom lockedRoomReq = new Classroom();
+                lockedRoomReq.setSubjectName("คณิตศาสตร์ล็อกห้อง");
+                lockedRoomReq.setGradeLevel("ม.4");
+                lockedRoomReq.setRoomName("ม.4/2");
+                lockedRoomReq.setPersonaTone("เป็นกันเอง ชวนคิด");
+                lockedRoomReq.setScaffoldingLevel(2);
+                Classroom lockedRoom = teacherController.createClassroom(teacherBearer, lockedRoomReq);
+                assertTrue(lockedRoom.isLocked());
+
+                Long createdStudentId = null;
+                try {
+                        // 1. PIN ใหม่ -> ต้องตอบ NEW_PIN
+                        Map<String, Object> checkNew = authController.studentPinEnter(
+                                        new AuthController.StudentPinEnterRequest(uniquePin, openRoom.getJoinCode()));
+                        assertEquals("NEW_PIN", checkNew.get("status"));
+
+                        // 2. สมัครด้วย PIN + ชื่อ + ระดับชั้น เข้าห้องเปิดอิสระ -> เข้าได้ทันทีไม่ต้องรออนุมัติ
+                        Map<String, Object> registered = authController.studentPinRegister(
+                                        new AuthController.StudentPinRegisterRequest(uniquePin, "น้องปิ่น-" + suffix, "ม.4", openRoom.getJoinCode()));
+                        assertEquals("REGISTERED", registered.get("status"));
+                        assertEquals("AUTO_JOINED", registered.get("joinStatus"));
+                        assertEquals(openRoom.getId(), registered.get("joinedClassroomId"));
+                        AuthService.UserView studentUser = (AuthService.UserView) registered.get("user");
+                        createdStudentId = studentUser.id();
+                        String studentBearer = "Bearer " + registered.get("token");
+
+                        // 3. สมัครซ้ำด้วย PIN เดิม -> ห้ามซ้ำ (409)
+                        ResponseStatusException dup = assertThrows(ResponseStatusException.class,
+                                        () -> authController.studentPinRegister(
+                                                        new AuthController.StudentPinRegisterRequest(uniquePin, "คนซ้ำ", "ม.5", null)));
+                        assertEquals(409, dup.getStatusCode().value());
+
+                        // 4. เข้าสู่ระบบครั้งต่อไปด้วย PIN เดิม -> LOGGED_IN ทันที
+                        Map<String, Object> relogin = authController.studentPinEnter(
+                                        new AuthController.StudentPinEnterRequest(uniquePin, null));
+                        assertEquals("LOGGED_IN", relogin.get("status"));
+
+                        // 5. ห้องที่ล็อก: ส่งคำขอจะค้างเป็น PENDING ไม่ auto-approve
+                        Map<String, Object> pendingRes = studentClassroomController.submitJoinRequest(
+                                        studentBearer, new StudentClassroomController.JoinCodeRequest(lockedRoom.getJoinCode()));
+                        assertEquals("PENDING", pendingRes.get("status"));
+
+                        // 6. ครูปลดล็อกห้อง -> ห้องจะขึ้นใน open-classrooms และนักเรียนเข้าได้ทันทีไม่ต้องรออนุมัติ
+                        Map<String, Object> unlocked = teacherController.updateClassroomLock(
+                                        teacherBearer, lockedRoom.getId(), new TeacherController.LockClassroomRequest(false));
+                        assertEquals(false, unlocked.get("locked"));
+
+                        List<Map<String, Object>> openRoomsForStudent = studentClassroomController.listOpenClassrooms(studentBearer);
+                        assertTrue(openRoomsForStudent.stream().anyMatch(r -> lockedRoom.getId().equals(r.get("id"))));
+
+                        Map<String, Object> autoJoinRes = studentClassroomController.submitJoinRequest(
+                                        studentBearer, new StudentClassroomController.JoinCodeRequest(lockedRoom.getJoinCode()));
+                        assertEquals("APPROVED", autoJoinRes.get("status"));
+                        assertEquals(true, autoJoinRes.get("autoApproved"));
+                } finally {
+                        if (createdStudentId != null) {
+                                teacherStudentController.deleteStudent(adminBearer, createdStudentId);
+                        }
+                        teacherController.deleteClassroom(teacherBearer, openRoom.getId());
+                        teacherController.deleteClassroom(teacherBearer, lockedRoom.getId());
+                        schoolUserController.deleteTeacher(adminBearer, teacher.id());
+                }
+        }
 }

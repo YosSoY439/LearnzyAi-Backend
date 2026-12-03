@@ -76,7 +76,35 @@ public class StudentClassroomController {
                         "subjectName", classroom.getSubjectName(),
                         "gradeLevel", classroom.getGradeLevel() == null ? "" : classroom.getGradeLevel(),
                         "roomName", classroom.getRoomName() == null ? "" : classroom.getRoomName(),
-                        "teacherName", resolveTeacherDisplay(classroom)))
+                        "teacherName", resolveTeacherDisplay(classroom),
+                        "locked", classroom.isLocked()))
+                .toList();
+    }
+
+    // ดูห้องเรียนที่ไม่ได้ล็อก (เปิดอิสระ) ที่นักเรียนยังไม่ได้เข้า — ใครก็ได้ที่มีบัญชีสามารถกดเข้าเรียนได้ทันทีไม่ต้องรออนุมัติ
+    @GetMapping("/open-classrooms")
+    public List<Map<String, Object>> listOpenClassrooms(
+            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authHeader) {
+        Optional<UserAccount> userOpt = authService.resolveUser(authHeader);
+        if (userOpt.isEmpty() || !"STUDENT".equalsIgnoreCase(userOpt.get().getRole())) {
+            return List.of();
+        }
+        UserAccount student = userOpt.get();
+        Set<Long> enrolledIds = classroomStudentRepository.findByStudentId(student.getId()).stream()
+                .map(ClassroomStudent::getClassroomId)
+                .collect(Collectors.toSet());
+
+        return classroomRepository.findByLockedFalseOrderByIdAsc().stream()
+                .filter(room -> !enrolledIds.contains(room.getId()))
+                .map(room -> Map.<String, Object>of(
+                        "id", room.getId(),
+                        "joinCode", room.getJoinCode() == null ? "" : room.getJoinCode(),
+                        "schoolName", room.getSchoolName() == null ? "" : room.getSchoolName(),
+                        "subjectName", room.getSubjectName(),
+                        "gradeLevel", room.getGradeLevel() == null ? "" : room.getGradeLevel(),
+                        "roomName", room.getRoomName() == null ? "" : room.getRoomName(),
+                        "teacherName", resolveTeacherDisplay(room),
+                        "locked", false))
                 .toList();
     }
 
@@ -119,10 +147,40 @@ public class StudentClassroomController {
         }
         Classroom room = classroomRepository.findByJoinCodeIgnoreCase(rawCode)
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "ไม่พบห้องเรียนที่ใช้รหัส " + rawCode));
-        authService.verifySameSchool(student, room.getSchoolName());
 
         if (classroomStudentRepository.existsByClassroomIdAndStudentId(room.getId(), student.getId())) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "คุณอยู่ในห้องเรียนนี้อยู่แล้ว สามารถเลือกเข้าห้องได้ทันที");
+        }
+
+        // ห้องที่ไม่ได้ล็อก (เปิดอิสระ): ใครก็ได้ที่มีบัญชีเข้าเรียนได้ทันทีโดยไม่ต้องรอครูอนุมัติ
+        if (!room.isLocked()) {
+            ClassroomStudent link = new ClassroomStudent();
+            link.setClassroomId(room.getId());
+            link.setStudentId(student.getId());
+            classroomStudentRepository.save(link);
+            joinRequestRepository.findByClassroomIdAndStudentId(room.getId(), student.getId()).ifPresent(req -> {
+                req.setStatus("APPROVED");
+                req.setReviewedAt(LocalDateTime.now());
+                joinRequestRepository.save(req);
+            });
+            return Map.ofEntries(
+                    Map.entry("id", room.getId()),
+                    Map.entry("classroomId", room.getId()),
+                    Map.entry("joinCode", room.getJoinCode() == null ? "" : room.getJoinCode()),
+                    Map.entry("subjectName", room.getSubjectName()),
+                    Map.entry("gradeLevel", room.getGradeLevel() == null ? "" : room.getGradeLevel()),
+                    Map.entry("roomName", room.getRoomName() == null ? "" : room.getRoomName()),
+                    Map.entry("teacherName", resolveTeacherDisplay(room)),
+                    Map.entry("schoolName", room.getSchoolName() == null ? "" : room.getSchoolName()),
+                    Map.entry("status", "APPROVED"),
+                    Map.entry("autoApproved", true),
+                    Map.entry("requestedAt", LocalDateTime.now().toString())
+            );
+        }
+
+        // ห้องที่ล็อก: ตรวจโรงเรียน (เฉพาะบัญชีที่ผูกโรงเรียนไว้แล้ว) และสร้างคำขอให้ครูอนุมัติ
+        if (student.getSchoolName() != null && !student.getSchoolName().isBlank()) {
+            authService.verifySameSchool(student, room.getSchoolName());
         }
 
         Optional<ClassroomJoinRequest> existingOpt = joinRequestRepository.findByClassroomIdAndStudentId(room.getId(), student.getId());

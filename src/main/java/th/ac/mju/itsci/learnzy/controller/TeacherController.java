@@ -89,6 +89,7 @@ public class TeacherController {
         fresh.setLearningObjectives(classroom.getLearningObjectives());
         fresh.setCurriculumReference(classroom.getCurriculumReference());
         fresh.setCoreProblemSet(classroom.getCoreProblemSet() == null ? null : classroom.getCoreProblemSet().trim());
+        fresh.setLocked(classroom.rawLocked() == null ? Boolean.TRUE : classroom.rawLocked());
 
         boolean isAdmin = "ADMIN".equalsIgnoreCase(caller.getRole());
         UserAccount assignedTeacher = isAdmin
@@ -189,6 +190,9 @@ public class TeacherController {
         if (classroomRequest.getCoreProblemSet() != null) {
             classroom.setCoreProblemSet(classroomRequest.getCoreProblemSet().trim());
         }
+        if (classroomRequest.rawLocked() != null) {
+            classroom.setLocked(classroomRequest.rawLocked());
+        }
         Classroom saved = classroomRepository.save(classroom);
         faqCacheRepository.deleteByClassroomId(classroomId);
         return saved;
@@ -220,6 +224,25 @@ public class TeacherController {
                 "scaffoldingLevel", classroom.getScaffoldingLevel(),
                 "customRules", classroom.getCustomRules() == null ? "" : classroom.getCustomRules(),
                 "coreProblemSet", classroom.getCoreProblemSet() == null ? "" : classroom.getCoreProblemSet()
+        );
+    }
+
+    // 1b. สลับสถานะล็อก/ปลดล็อกห้องเรียน (ล็อก = ต้องอนุมัติ, ปลดล็อก = ใครก็ได้ที่มีบัญชีเข้าเรียนได้ทันที)
+    @PutMapping("/classrooms/{classroomId}/lock")
+    @Transactional
+    public Map<String, Object> updateClassroomLock(
+            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authHeader,
+            @PathVariable("classroomId") Long classroomId,
+            @RequestBody(required = false) LockClassroomRequest request) {
+        UserAccount caller = authService.requireUser(authHeader, "TEACHER", "ADMIN");
+        Classroom classroom = requireClassroom(classroomId);
+        authService.verifyClassroomAccess(caller, classroom);
+        boolean nextLocked = request == null || request.locked() == null ? !classroom.isLocked() : request.locked();
+        classroom.setLocked(nextLocked);
+        classroomRepository.save(classroom);
+        return Map.of(
+                "classroomId", classroom.getId(),
+                "locked", classroom.isLocked()
         );
     }
 
@@ -347,4 +370,6 @@ public class TeacherController {
             this(scaffoldingLevel, customRules, null);
         }
     }
+
+    public record LockClassroomRequest(Boolean locked) {}
 }

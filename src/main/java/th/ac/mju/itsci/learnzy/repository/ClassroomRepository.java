@@ -11,5 +11,6 @@ public interface ClassroomRepository extends JpaRepository<Classroom, Long> {
     boolean existsByJoinCodeIgnoreCase(String joinCode);
     List<Classroom> findByOwnerTeacherIdOrderByIdAsc(Long ownerTeacherId);
     List<Classroom> findBySchoolNameIgnoreCaseOrderByIdAsc(String schoolName);
+    List<Classroom> findByLockedFalseOrderByIdAsc();
     long countByOwnerTeacherId(Long ownerTeacherId);
 }
