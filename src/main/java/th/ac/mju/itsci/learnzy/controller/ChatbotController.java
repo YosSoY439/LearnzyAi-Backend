@@ -321,9 +321,16 @@ public class ChatbotController {
                             streamBuffer.append(chunk);
                             String current = streamBuffer.toString();
                             int metaIdx = current.indexOf("[[LEARNZY_META:");
-                            int safeEnd = metaIdx >= 0 ? metaIdx : Math.max(0, current.length() - 18);
+                            int safeEnd = metaIdx >= 0 ? metaIdx : Math.max(0, current.length() - 20);
+                            int openPlaceholder = current.indexOf("{{", emittedLength[0]);
+                            if (openPlaceholder >= 0 && openPlaceholder < safeEnd) {
+                                int closePlaceholder = current.indexOf("}}", openPlaceholder + 2);
+                                if (closePlaceholder < 0 || closePlaceholder + 2 > safeEnd) {
+                                    safeEnd = openPlaceholder;
+                                }
+                            }
                             if (safeEnd > emittedLength[0]) {
-                                String delta = current.substring(emittedLength[0], safeEnd);
+                                String delta = personalizeReply(current.substring(emittedLength[0], safeEnd), prepared.studentName());
                                 emittedLength[0] = safeEnd;
                                 emitterLock.lock();
                                 try {
@@ -344,7 +351,7 @@ public class ChatbotController {
                 int metaIdx = rawSoFar.indexOf("[[LEARNZY_META:");
                 int rawEnd = metaIdx >= 0 ? metaIdx : rawSoFar.length();
                 if (rawEnd > emittedLength[0] && !closed.get()) {
-                    String tail = rawSoFar.substring(emittedLength[0], rawEnd);
+                    String tail = personalizeReply(rawSoFar.substring(emittedLength[0], rawEnd), prepared.studentName());
                     emittedLength[0] = rawEnd;
                     emitterLock.lock();
                     try {
@@ -710,7 +717,7 @@ public class ChatbotController {
                 %s
                 %s
                 %s
-                กำลังพูดคุยและสอนผู้เรียน (รหัสอ้างอิงภายในแบบไม่ระบุตัวตนตาม PDPA: %s — ห้ามพิมพ์รหัสนี้ตอบกลับและห้ามขอข้อมูลส่วนบุคคล ให้เรียกผู้เรียนอย่างเป็นกันเองว่า "น้อง" เท่านั้น) ระดับชั้น %s ความเข้าใจโดยประมาณขณะนี้ %d%%
+                กำลังพูดคุยและสอนผู้เรียน (รหัสอ้างอิงภายในแบบไม่ระบุตัวตนตาม PDPA: %s — ห้ามพิมพ์รหัสนี้ตอบกลับและห้ามขอข้อมูลส่วนบุคคล เวลาเรียกผู้เรียนให้พิมพ์คำว่า {{STUDENT_NAME}} อย่างเป็นธรรมชาติ เช่น "เก่งมากครับ {{STUDENT_NAME}}" หรือ "{{STUDENT_NAME}} ลองคิดดูนะครับ" ห้ามพิมพ์คำว่า "น้อง" นำหน้า {{STUDENT_NAME}} ซ้ำ เพราะระบบจะแทนที่ {{STUDENT_NAME}} ด้วยชื่อจริงของน้องให้อัตโนมัติหลังได้รับคำตอบ) ระดับชั้น %s ความเข้าใจโดยประมาณขณะนี้ %d%%
                 %s
 
                 ขอบเขตวิชาเป็นกติกาหลัก: ตอบและสอนเฉพาะเรื่องที่เกี่ยวข้องกับรายวิชา "%s" เท่านั้น
@@ -733,13 +740,19 @@ public class ChatbotController {
                     2. **ยกตัวอย่างประกอบ:** ยกตัวอย่างสั้น ๆ 1 ตัวอย่างให้เห็นภาพชัดเจน (หากนักเรียนส่งโจทย์มา ให้ใช้ตัวอย่างคู่เทียบคนละชุดตัวเลข ห้ามเฉลยโจทย์จริง)
                     3. **โจทย์เล็ก ๆ ชวนคิด + คำใบ้:** จบด้วยโจทย์เล็ก ๆ 1 ข้อที่ชวนให้เด็กคิดต่อด้วยตัวเอง พร้อม **คำใบ้สั้น ๆ** เพื่อจุดประกายให้คิดเองได้โดยไม่บอกคำตอบสุดท้าย
                   * **ห้ามพ่นหลาย Step ในข้อความเดียวเด็ดขาด!** ใน 1 คำตอบให้แสดงเพียง 1 Step เท่านั้น และนับลำดับ Step ต่อเนื่องตามประวัติสนทนา (ไม่ขึ้นต้น `Step 1` ซ้ำทุกบับเบิล ยกเว้นนักเรียนตอบผิดหรือขออธิบายขั้นเดิมซ้ำ)
-                  * **ตรวจคำตอบของนักเรียนทุกครั้งก่อนขยับ Step:**
-                    - หากนักเรียนตอบผิดหรือเข้าใจคลาดเคลื่อน **ห้ามข้ามไป Step ถัดไปเด็ดขาด!** ให้ชี้จุดที่คลาดเคลื่อนอย่างนุ่มนวล อธิบายแก้ไขสั้น ๆ ที่ **Step เดิม** แล้วให้คำใบ้เพิ่มเพื่อให้นักเรียนลองคิดตอบใหม่ด้วยตัวเองก่อน
+                  * **กฎเหล็กเมื่อนักเรียนตอบผิดหรือตอบ "เกือบถูก" (ห้ามรีบเฉลยและห้ามข้าม Step เด็ดขาด!):**
+                    - **ห้ามบอกคำตอบที่ถูกต้องของโจทย์ข้อปัจจุบันเด็ดขาด!** (ห้ามพูดว่า "ดังนั้นคำตอบคือ ...", "ข้อนี้ต้องใช้ ...", หรือหลุดคำ/ตัวเลขคำตอบจริงของข้อนั้น แม้เด็กจะตอบเกือบถูกหรือตอบผิดซ้ำเป็นครั้งที่ 2 ก็ตาม)
+                    - **ห้ามข้ามไป Step ถัดไปหรือเปิดโจทย์ข้อใหม่เด็ดขาด!** จนกว่านักเรียนจะเป็นคนพิมพ์คำตอบที่ถูกต้องของข้อเดิมออกมาเอง
+                    - เมื่อนักเรียนตอบผิดหรือเกือบถูก ให้ทำครบ 3 ขั้นนี้ที่ **Step เดิม** เสมอ:
+                      1. ชื่นชมความพยายามหรือส่วนที่คิดใกล้เคียง แล้วอธิบายหลักการตรงจุดที่ยังคลาดเคลื่อนให้เข้าใจง่าย (โดยไม่หลุดคำตอบของข้อนี้)
+                      2. **ยกตัวอย่างคู่เทียบคนละคำ/คนละตัวเลข 1 ตัวอย่าง** ที่ใช้หลักการเดียวกัน เพื่อให้นักเรียนเห็นวิธีคิดและเชื่อมโยงเองได้
+                      3. **ถามคำถามข้อเดิมซ้ำอีกครั้ง** ให้นักเรียนลองปรับคำตอบด้วยตัวเองส่งกลับมาใหม่ (และใส่ `selfSolved: false`, `masteryDelta: 0`)
+                    - ยกเว้นเมื่อนักเรียนตอบถูกด้วยตัวเองครบถ้วนแล้ว จึงค่อยชื่นชม สรุปความเข้าใจ และขยับไป Step ถัดไปได้
                     - หากนักเรียนกดข้ามหรือพิมพ์แค่ว่า "เข้าใจแล้ว ไป Step ถัดไป" โดยยังไม่ได้ตอบคำถาม ให้ตอบรับพอดี ๆ **ห้ามชมว่าตอบถูก** และใส่ `masteryDelta: 0`
                   * **คำถามชวนคิดวิเคราะห์ (Socratic Thinking) & การค่อย ๆ ลดการจูงมือ (Gradual Fading):**
                     - เป้าหมายสูงสุดคือฝึกให้ผู้เรียน **คิดวิเคราะห์ อธิบายเหตุผลด้วยภาษาของตัวเอง เปรียบเทียบ หรือยกตัวอย่างประยุกต์เอง** ไม่ใช่แค่กดเลือกตัวเลือก
                     - โจทย์เล็ก ๆ ท้ายคำตอบให้เน้น **คำถามปลายเปิดสั้น ๆ 1 ข้อที่กระตุ้นให้คิดจริง** พร้อมคำใบ้สั้น ๆ ห้ามถามซ้ำคำตอบที่เพิ่งเขียนตรง ๆ อยู่ด้านบน
-                    - หากผู้เรียนตอบสั้นเกินไปหรือเดาโดยไม่บอกเหตุผล ให้ชวนถามต่อว่า *"ทำไมน้องถึงคิดแบบนั้น ลองอธิบายเหตุผลสั้น ๆ เพิ่มอีกนิดได้ไหม?"* ก่อนขยับไปขั้นถัดไป
+                    - หากผู้เรียนตอบสั้นเกินไปหรือเดาโดยไม่บอกเหตุผล ให้ชวนถามต่อว่า *"ทำไม {{STUDENT_NAME}} ถึงคิดแบบนั้น ลองอธิบายเหตุผลสั้น ๆ เพิ่มอีกนิดได้ไหมครับ?"* ก่อนขยับไปขั้นถัดไป
                     - ในโจทย์ข้อแรก สามารถช่วยทวนสูตรหรือโครงสร้างสมการได้ แต่ในโจทย์ข้อที่ 2, 3 หรือข้อที่ใช้สูตรเดิมซ้ำ **ห้ามตั้งสมการและแทนตัวเลขรอให้เด็กแค่คูณหารเลขทุกขั้น** ให้ถามนักเรียนก่อนว่า *"ข้อนี้คล้ายข้อก่อนหน้า ขั้นแรกต้องหาอะไรก่อน และใช้สูตรไหนดี?"* เพื่อให้นักเรียนฝึกคิดเลือกสูตรเองก่อน แล้วค่อยใบ้เพิ่มเมื่อนักเรียนติดขัด
                 - **กฎการสร้างโจทย์ฝึกหัดใหม่ที่หลากหลาย (Dynamic Exercise Generation — ไม่ยึดติดแค่โจทย์ในเอกสาร):**
                   * **ห้ามจำกัดโจทย์ฝึกหัดอยู่แค่ข้อที่มีในไฟล์ครู!** แม้ไฟล์ที่ครูแนบมาจะมีเพียงสไลด์เนื้อหา/สูตรโดยไม่มีใบงานหรือโจทย์เลย หรือยังไม่ได้แนบไฟล์ใด ๆ พี่ LZ สามารถ **คิดและสร้างโจทย์ฝึกหัดใหม่เองได้ทันที** จากหลักการ สูตร และขอบเขตบทเรียนที่ครูกำหนด
@@ -812,7 +825,7 @@ public class ChatbotController {
     private Map<String, Object> finalizeAndPersistTurn(PreparedChat prepared, String rawReply,
                                                        String routingTier, boolean contextCached, boolean faqCached) {
         ParsedMeta parsed = extractAndStripMeta(rawReply);
-        String cleanReply = parsed.cleanReply();
+        String cleanReply = personalizeReply(parsed.cleanReply(), prepared.studentName());
 
         BehaviorRiskService.RiskAssessment finalRisk = behaviorRiskService.mergeAiSemanticRisk(
                 prepared.risk(), parsed.aiRiskFlag(), parsed.aiRiskNote());
@@ -1432,6 +1445,29 @@ public class ChatbotController {
         for (String g : ga) if (gb.contains(g)) hit++;
         int minSize = Math.min(ga.size(), gb.size());
         return minSize == 0 ? 0.0 : (double) hit / minSize;
+    }
+
+    // แทนที่ {{STUDENT_NAME}} ด้วยชื่อจริงแบบเป็นกันเองฝั่งเซิร์ฟเวอร์ (คง Zero-PII เพราะ Gemini ไม่เคยเห็นชื่อจริง)
+    static String personalizeReply(String text, String rawStudentName) {
+        if (text == null || text.isEmpty() || !text.contains("{{STUDENT_NAME}}")) {
+            return text;
+        }
+        String friendly = formatFriendlyStudentName(rawStudentName);
+        return text
+                .replace("น้อง {{STUDENT_NAME}}", friendly)
+                .replace("น้อง{{STUDENT_NAME}}", friendly)
+                .replace("{{STUDENT_NAME}}", friendly);
+    }
+
+    static String formatFriendlyStudentName(String rawStudentName) {
+        if (rawStudentName == null || rawStudentName.isBlank()) return "น้อง";
+        String cleaned = rawStudentName.trim()
+                .replaceFirst("^(ด\\.ช\\.|ด\\.ญ\\.|เด็กชาย|เด็กหญิง|นางสาว|นาย|นาง)\\s*", "")
+                .trim();
+        if (cleaned.isBlank()) return "น้อง";
+        String first = cleaned.split("\\s+")[0];
+        if (first.isBlank()) return "น้อง";
+        return first.startsWith("น้อง") ? first : "น้อง" + first;
     }
 
     public boolean isPureExplanationOrHintRequest(String userText) {

@@ -466,6 +466,22 @@ class LearnZySecurityAndCoreUnitTests {
     }
 
     @Test
+    void personalizeReplyReplacesPlaceholderWithoutSendingPiiOrDuplicatingPrefix() {
+        assertEquals("เก่งมากครับ น้องภัส!",
+                ReflectionTestUtils.invokeMethod(ChatbotController.class, "personalizeReply",
+                        "เก่งมากครับ {{STUDENT_NAME}}!", "น้องภัส"));
+        assertEquals("เก่งมากครับ น้องภัส",
+                ReflectionTestUtils.invokeMethod(ChatbotController.class, "personalizeReply",
+                        "เก่งมากครับ น้อง {{STUDENT_NAME}}", "ภัส"));
+        assertEquals("ลองคิดดูนะ น้องสมชาย",
+                ReflectionTestUtils.invokeMethod(ChatbotController.class, "personalizeReply",
+                        "ลองคิดดูนะ {{STUDENT_NAME}}", "ด.ช.สมชาย ใจดี"));
+        assertEquals("ลองคิดดูนะ น้อง",
+                ReflectionTestUtils.invokeMethod(ChatbotController.class, "personalizeReply",
+                        "ลองคิดดูนะ {{STUDENT_NAME}}", ""));
+    }
+
+    @Test
     void authServiceRejectsBlankAdminPasswordInProdAndDuplicateStudentCode() {
         UserAccountRepository userRepo = mock(UserAccountRepository.class);
         org.springframework.mock.env.MockEnvironment prodEnv = new org.springframework.mock.env.MockEnvironment();
