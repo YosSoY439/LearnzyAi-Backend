@@ -1350,7 +1350,7 @@ class LearnZyFeatureTests {
         void studentPinSelfRegistrationUniquenessAndClassroomLockUnlockWork() {
                 String adminBearer = "Bearer " + authService.login("admin1", "1234").token();
                 String suffix = String.valueOf(System.currentTimeMillis());
-                String uniquePin = "PIN" + suffix.substring(suffix.length() - 6);
+                String uniquePin = suffix.substring(suffix.length() - 5);
                 SchoolUserController.TeacherView teacher = schoolUserController.createTeacher(
                                 adminBearer,
                                 new SchoolUserController.CreateTeacherRequest("t_pin_" + suffix, "1234",
@@ -1378,6 +1378,14 @@ class LearnZyFeatureTests {
 
                 Long createdStudentId = null;
                 try {
+                        // 0. PIN ที่ไม่ใช่ตัวเลข 5 หลัก -> ต้องปฏิเสธ (400)
+                        ResponseStatusException shortPin = assertThrows(ResponseStatusException.class,
+                                        () -> authController.studentPinEnter(new AuthController.StudentPinEnterRequest("1234", null)));
+                        assertEquals(400, shortPin.getStatusCode().value());
+                        ResponseStatusException alphaPin = assertThrows(ResponseStatusException.class,
+                                        () -> authController.studentPinRegister(new AuthController.StudentPinRegisterRequest("AB123", "ทดสอบ", "ม.5", null)));
+                        assertEquals(400, alphaPin.getStatusCode().value());
+
                         // 1. PIN ใหม่ -> ต้องตอบ NEW_PIN
                         Map<String, Object> checkNew = authController.studentPinEnter(
                                         new AuthController.StudentPinEnterRequest(uniquePin, openRoom.getJoinCode()));

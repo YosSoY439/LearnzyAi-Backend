@@ -218,11 +218,8 @@ public class AuthController {
 
     private String normalizeStudentPin(String rawPin) {
         String clean = rawPin == null ? "" : rawPin.trim();
-        if (clean.isBlank()) {
-            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "กรุณากรอกรหัส PIN ของคุณ");
-        }
-        if (clean.length() < 2 || clean.length() > 40 || clean.chars().anyMatch(Character::isWhitespace)) {
-            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "PIN ต้องมี 2–40 ตัวอักษรและไม่มีเว้นวรรค");
+        if (!clean.matches("^\\d{5}$")) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "กรุณากรอก PIN เป็นตัวเลข 5 หลัก (เช่น 65001)");
         }
         return clean;
     }
