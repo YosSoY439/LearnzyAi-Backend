@@ -149,8 +149,7 @@ public class AuthService {
                 .orElseThrow(
                         () -> new ResponseStatusException(HttpStatus.UNAUTHORIZED, "ชื่อผู้ใช้หรือรหัสผ่านไม่ถูกต้อง"));
         if (account.isPasswordless() || account.getPasswordHash() == null || account.getPasswordHash().isBlank()) {
-            throw new ResponseStatusException(HttpStatus.UNAUTHORIZED,
-                    "บัญชีนักเรียนกรุณาเข้าสู่ระบบผ่านแท็บนักเรียนด้วยรหัสห้องเรียนหรือรหัสนักเรียน");
+            throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "ชื่อผู้ใช้หรือรหัสผ่านไม่ถูกต้อง");
         }
         if (!verifyPassword(rawPassword, account.getPasswordHash())) {
             throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "ชื่อผู้ใช้หรือรหัสผ่านไม่ถูกต้อง");
@@ -164,8 +163,8 @@ public class AuthService {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "กรุณาระบุชื่อนักเรียน");
         }
         String cleanCode = studentCode == null ? "" : studentCode.trim();
-        if (cleanCode.length() > 40) {
-            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "รหัสนักเรียนยาวเกินกำหนด");
+        if (!cleanCode.isBlank() && !cleanCode.matches("^\\d{5}$")) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "กรุณาระบุ PIN เป็นตัวเลข 5 หลัก (หรือเว้นว่าง)");
         }
         // shortcut: app-level uniqueness on studentCode (no DB unique constraint so legacy rows with blank/duplicate codes never break migration)
         if (!cleanCode.isBlank() && !userRepository.findByRoleAndStudentCodeIgnoreCase("STUDENT", cleanCode).isEmpty()) {
@@ -180,7 +179,7 @@ public class AuthService {
         account.setUsername(candidateUsername);
         account.setPasswordHash("");
         account.setPasswordless(true);
-        account.setStudentCode(cleanCode);
+        account.setStudentCode(cleanCode.isBlank() ? null : cleanCode);
         account.setDisplayName(displayName.trim());
         account.setRole("STUDENT");
         account.setGradeLevel(gradeLevel == null || gradeLevel.isBlank() ? "ม.5" : gradeLevel.trim());
@@ -256,6 +255,24 @@ public class AuthService {
         return prefix + name;
     }
 
+    public java.util.Map<Long, String> findTeacherDisplayNamesByUserIds(java.util.Collection<Long> userIds) {
+        if (userIds == null || userIds.isEmpty()) return java.util.Map.of();
+        java.util.Map<Long, String> result = new java.util.HashMap<>();
+        for (UserAccount u : userRepository.findAllById(userIds)) {
+            String formatted = formatNameWithPrefix(u);
+            if (formatted != null && !formatted.isBlank()) {
+                result.put(u.getId(), formatted);
+            }
+        }
+        return result;
+    }
+
+    public void revokeTokens(UserAccount user) {
+        if (user == null) return;
+        user.setTokenVersion(user.getTokenVersion() + 1);
+        userRepository.save(user);
+    }
+
     public String findTeacherDisplayNameByUserId(Long userId) {
         if (userId == null) return "";
         return userRepository.findById(userId)
@@ -290,22 +307,25 @@ public class AuthService {
         }
     }
 
-    // ตรวจสอบขอบเขตสิทธิ์การเข้าถึงห้องเรียน:
+    // ตรวจสอบขอบเขตสิทธิ์การเข้าถึงห้องเรียน (fail-closed):
     // - ADMIN: เข้าถึงได้ทุกห้องเรียนในระบบ
     // - TEACHER: เข้าถึงได้เฉพาะห้องที่ตนเป็นเจ้าของ (ownerTeacherId == user.id)
-    // - STUDENT: ไม่มีสิทธิ์เข้าถึง API ฝั่งจัดการห้องเรียน
+    // - บทบาทอื่นทั้งหมด: ปฏิเสธสิทธิ์
     public void verifyClassroomAccess(UserAccount user, Classroom classroom) {
         if (user == null || classroom == null) {
             throw new ResponseStatusException(HttpStatus.FORBIDDEN, "ไม่มีสิทธิ์เข้าถึงห้องเรียนนี้");
         }
         String role = user.getRole() == null ? "" : user.getRole().trim().toUpperCase();
-        if ("STUDENT".equals(role)) {
-            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "บัญชีนักเรียนไม่มีสิทธิ์จัดการห้องเรียน");
+        if ("ADMIN".equals(role)) {
+            return;
         }
-        if ("TEACHER".equals(role)
-                && (classroom.getOwnerTeacherId() == null || !classroom.getOwnerTeacherId().equals(user.getId()))) {
-            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "คุณไม่มีสิทธิ์จัดการห้องเรียนของครูท่านอื่น");
+        if ("TEACHER".equals(role)) {
+            if (classroom.getOwnerTeacherId() == null || !classroom.getOwnerTeacherId().equals(user.getId())) {
+                throw new ResponseStatusException(HttpStatus.FORBIDDEN, "คุณไม่มีสิทธิ์จัดการห้องเรียนของครูท่านอื่น");
+            }
+            return;
         }
+        throw new ResponseStatusException(HttpStatus.FORBIDDEN, "บัญชีนี้ไม่มีสิทธิ์จัดการห้องเรียน");
     }
 
     public Optional<UserAccount> resolveUser(String authorizationHeader) {

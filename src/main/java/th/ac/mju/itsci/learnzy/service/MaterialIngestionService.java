@@ -6,6 +6,7 @@ import org.apache.pdfbox.text.PDFTextStripper;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.multipart.MultipartFile;
 import org.springframework.web.server.ResponseStatusException;
 import th.ac.mju.itsci.learnzy.entity.Classroom;
@@ -40,6 +41,7 @@ public class MaterialIngestionService {
     private final FaqCacheEntryRepository faqCacheRepository;
     private final GeminiService geminiService;
     private final ObjectMapper objectMapper;
+    private final TransactionTemplate transactionTemplate;
     private final ConcurrentHashMap<String, Object> refreshLocks = new ConcurrentHashMap<>();
 
     public MaterialIngestionService(
@@ -49,7 +51,8 @@ public class MaterialIngestionService {
             StudentMaterialRequestRepository materialRequestRepository,
             FaqCacheEntryRepository faqCacheRepository,
             GeminiService geminiService,
-            ObjectMapper objectMapper) {
+            ObjectMapper objectMapper,
+            TransactionTemplate transactionTemplate) {
         this.classroomRepository = classroomRepository;
         this.materialRepository = materialRepository;
         this.documentRepository = documentRepository;
@@ -57,6 +60,7 @@ public class MaterialIngestionService {
         this.faqCacheRepository = faqCacheRepository;
         this.geminiService = geminiService;
         this.objectMapper = objectMapper;
+        this.transactionTemplate = transactionTemplate;
     }
 
     public int uploadAndExtractPdf(Long classroomId, MultipartFile file) {
@@ -158,11 +162,13 @@ public class MaterialIngestionService {
         sourceDocument.setFileName(originalFileName);
         sourceDocument.setFileData(fileBytes);
         sourceDocument.setUploadedAt(uploadedTime);
-        CourseDocument persistedDoc = documentRepository.save(sourceDocument);
-        for (CourseMaterial chunk : savedChunks) {
-            chunk.setDocumentId(persistedDoc.getId());
-        }
-        materialRepository.saveAll(savedChunks);
+        transactionTemplate.executeWithoutResult(status -> {
+            CourseDocument persistedDoc = documentRepository.save(sourceDocument);
+            for (CourseMaterial chunk : savedChunks) {
+                chunk.setDocumentId(persistedDoc.getId());
+            }
+            materialRepository.saveAll(savedChunks);
+        });
         return savedChunks.size();
     }
 
@@ -174,7 +180,7 @@ public class MaterialIngestionService {
         if (!linkedChunks.isEmpty()) {
             materialRepository.deleteByDocumentId(documentId);
         } else if (fileName != null) {
-            materialRepository.deleteByClassroomIdAndFileName(classroomId, fileName);
+            materialRepository.deleteByClassroomIdAndFileNameAndDocumentIdIsNull(classroomId, fileName);
         }
         materialRepository.flush();
         documentRepository.deleteById(documentId);

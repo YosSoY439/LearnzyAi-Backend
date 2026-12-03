@@ -199,10 +199,18 @@ public class TeacherController {
         }
         classroom.setScaffoldingLevel(request.scaffoldingLevel());
         if (request.customRules() != null) {
-            classroom.setCustomRules(request.customRules().trim());
+            String rules = request.customRules().trim();
+            if (rules.length() > 4_000) {
+                throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "กติกาเพิ่มเติมต้องไม่เกิน 4,000 ตัวอักษร");
+            }
+            classroom.setCustomRules(rules);
         }
         if (request.coreProblemSet() != null) {
-            classroom.setCoreProblemSet(request.coreProblemSet().trim());
+            String core = request.coreProblemSet().trim();
+            if (core.length() > 8_000) {
+                throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "โจทย์กลางประจำบทต้องไม่เกิน 8,000 ตัวอักษร");
+            }
+            classroom.setCoreProblemSet(core);
         }
         classroomRepository.save(classroom);
         faqCacheRepository.deleteByClassroomId(classroomId);

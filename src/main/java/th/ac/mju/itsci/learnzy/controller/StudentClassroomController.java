@@ -66,6 +66,7 @@ public class StudentClassroomController {
             visible = classroomRepository.findAll().stream().sorted(Comparator.comparing(Classroom::getId)).toList();
         }
 
+        Map<Long, String> teacherNames = batchTeacherNames(visible);
         return visible.stream()
                 .map(classroom -> Map.<String, Object>of(
                         "id", classroom.getId(),
@@ -73,7 +74,7 @@ public class StudentClassroomController {
                         "subjectName", classroom.getSubjectName(),
                         "gradeLevel", classroom.getGradeLevel() == null ? "" : classroom.getGradeLevel(),
                         "roomName", classroom.getRoomName() == null ? "" : classroom.getRoomName(),
-                        "teacherName", resolveTeacherDisplay(classroom),
+                        "teacherName", resolveTeacherDisplay(classroom, teacherNames),
                         "locked", classroom.isLocked()))
                 .toList();
     }
@@ -91,16 +92,18 @@ public class StudentClassroomController {
                 .map(ClassroomStudent::getClassroomId)
                 .collect(Collectors.toSet());
 
-        return classroomRepository.findByLockedFalseOrderByIdAsc().stream()
+        List<Classroom> openRooms = classroomRepository.findByLockedFalseOrderByIdAsc().stream()
                 .filter(room -> !enrolledIds.contains(room.getId()))
+                .toList();
+        Map<Long, String> teacherNames = batchTeacherNames(openRooms);
+        return openRooms.stream()
                 .map(room -> Map.<String, Object>of(
                         "id", room.getId(),
-                        "joinCode", room.getJoinCode() == null ? "" : room.getJoinCode(),
                         "schoolName", room.getSchoolName() == null ? "" : room.getSchoolName(),
                         "subjectName", room.getSubjectName(),
                         "gradeLevel", room.getGradeLevel() == null ? "" : room.getGradeLevel(),
                         "roomName", room.getRoomName() == null ? "" : room.getRoomName(),
-                        "teacherName", resolveTeacherDisplay(room),
+                        "teacherName", resolveTeacherDisplay(room, teacherNames),
                         "locked", false))
                 .toList();
     }
@@ -118,20 +121,22 @@ public class StudentClassroomController {
                 .findByStudentIdAndStatusOrderByRequestedAtDesc(student.getId(), "PENDING");
         if (pending.isEmpty()) return List.of();
         Set<Long> roomIds = pending.stream().map(ClassroomJoinRequest::getClassroomId).collect(Collectors.toSet());
-        Map<Long, Classroom> roomMap = classroomRepository.findAllById(roomIds).stream()
+        List<Classroom> rooms = classroomRepository.findAllById(roomIds);
+        Map<Long, Classroom> roomMap = rooms.stream()
                 .collect(Collectors.toMap(Classroom::getId, room -> room, (a, b) -> a));
+        Map<Long, String> teacherNames = batchTeacherNames(rooms);
 
         return pending.stream()
                 .map(req -> {
                     Classroom room = roomMap.get(req.getClassroomId());
                     if (room == null) return null;
-                    return toStudentJoinRequestMap(req, room);
+                    return toStudentJoinRequestMap(req, room, teacherNames);
                 })
                 .filter(Objects::nonNull)
                 .toList();
     }
 
-    // ส่งคำขอเข้าห้องเรียนด้วยรหัสห้องเรียน 6 หลัก เพื่อให้ครูอนุมัติ
+    // ส่งคำขอเข้าห้องเรียนด้วยรหัสห้องเรียน 6 หลัก หรือกดเข้าห้องเปิดอิสระด้วย classroomId
     @PostMapping("/join-requests")
     @Transactional
     public Map<String, Object> submitJoinRequest(
@@ -139,11 +144,20 @@ public class StudentClassroomController {
             @RequestBody(required = false) JoinCodeRequest request) {
         UserAccount student = authService.requireUser(authHeader, "STUDENT");
         String rawCode = request == null || request.joinCode() == null ? "" : request.joinCode().trim().toUpperCase();
-        if (rawCode.isBlank()) {
+        Long requestedRoomId = request == null ? null : request.classroomId();
+        Classroom room;
+        if (!rawCode.isBlank()) {
+            room = classroomRepository.findByJoinCodeIgnoreCase(rawCode)
+                    .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "ไม่พบห้องเรียนที่ใช้รหัส " + rawCode));
+        } else if (requestedRoomId != null) {
+            room = classroomRepository.findById(requestedRoomId)
+                    .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "ไม่พบห้องเรียน"));
+            if (room.isLocked()) {
+                throw new ResponseStatusException(HttpStatus.FORBIDDEN, "ห้องเรียนนี้ถูกล็อก กรุณากรอกรหัสห้องเรียน 6 หลักเพื่อส่งคำขอ");
+            }
+        } else {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "กรุณากรอกรหัสห้องเรียน 6 หลัก");
         }
-        Classroom room = classroomRepository.findByJoinCodeIgnoreCase(rawCode)
-                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "ไม่พบห้องเรียนที่ใช้รหัส " + rawCode));
 
         if (classroomStudentRepository.existsByClassroomIdAndStudentId(room.getId(), student.getId())) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "คุณอยู่ในห้องเรียนนี้อยู่แล้ว สามารถเลือกเข้าห้องได้ทันที");
@@ -200,7 +214,7 @@ public class StudentClassroomController {
             saved = joinRequestRepository.save(created);
         }
 
-        return toStudentJoinRequestMap(saved, room);
+        return toStudentJoinRequestMap(saved, room, batchTeacherNames(List.of(room)));
     }
 
     // ยกเลิกคำขอเข้าห้องเรียนที่ยังรออนุมัติ
@@ -219,9 +233,21 @@ public class StudentClassroomController {
         return Map.of("cancelled", true, "requestId", requestId);
     }
 
+    private Map<Long, String> batchTeacherNames(List<Classroom> rooms) {
+        Set<Long> ownerIds = rooms.stream()
+                .map(Classroom::getOwnerTeacherId)
+                .filter(Objects::nonNull)
+                .collect(Collectors.toSet());
+        return authService.findTeacherDisplayNamesByUserIds(ownerIds);
+    }
+
     private String resolveTeacherDisplay(Classroom classroom) {
+        return resolveTeacherDisplay(classroom, batchTeacherNames(List.of(classroom)));
+    }
+
+    private String resolveTeacherDisplay(Classroom classroom, Map<Long, String> teacherNames) {
         String ownerDisplay = classroom.getOwnerTeacherId() != null
-                ? authService.findTeacherDisplayNameByUserId(classroom.getOwnerTeacherId())
+                ? teacherNames.getOrDefault(classroom.getOwnerTeacherId(), "")
                 : "";
         return !ownerDisplay.isBlank()
                 ? ownerDisplay
@@ -229,7 +255,7 @@ public class StudentClassroomController {
                         ? "ครูประจำวิชา" : classroom.getTeacherName().trim());
     }
 
-    private Map<String, Object> toStudentJoinRequestMap(ClassroomJoinRequest req, Classroom room) {
+    private Map<String, Object> toStudentJoinRequestMap(ClassroomJoinRequest req, Classroom room, Map<Long, String> teacherNames) {
         return Map.of(
                 "id", req.getId(),
                 "classroomId", room.getId(),
@@ -237,12 +263,16 @@ public class StudentClassroomController {
                 "subjectName", room.getSubjectName(),
                 "gradeLevel", room.getGradeLevel() == null ? "" : room.getGradeLevel(),
                 "roomName", room.getRoomName() == null ? "" : room.getRoomName(),
-                "teacherName", resolveTeacherDisplay(room),
+                "teacherName", resolveTeacherDisplay(room, teacherNames),
                 "schoolName", room.getSchoolName() == null ? "" : room.getSchoolName(),
                 "status", req.getStatus(),
                 "requestedAt", req.getRequestedAt() == null ? "" : req.getRequestedAt().toString()
         );
     }
 
-    public record JoinCodeRequest(String joinCode) {}
+    public record JoinCodeRequest(String joinCode, Long classroomId) {
+        public JoinCodeRequest(String joinCode) {
+            this(joinCode, null);
+        }
+    }
 }

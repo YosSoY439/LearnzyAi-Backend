@@ -46,7 +46,7 @@ public class StudentGoalItemController {
     }
 
     @GetMapping("/api/student/goal-item")
-    @Transactional
+    @Transactional(readOnly = true)
     public GoalItemView getGoalItem(
             @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authHeader,
             @RequestParam(name = "studentName", required = false) String studentName,
@@ -55,7 +55,13 @@ public class StudentGoalItemController {
         verifyGoalClassroomAccess(user, classroomId);
         String effectiveName = resolveName(studentName, user);
         Long studentId = "STUDENT".equalsIgnoreCase(user.getRole()) ? user.getId() : null;
-        StudentGoalItem item = findOrCreate(studentId, effectiveName, classroomId);
+        StudentGoalItem item = findExisting(studentId, effectiveName, classroomId).orElseGet(() -> {
+            StudentGoalItem transientItem = new StudentGoalItem();
+            transientItem.setStudentId(studentId);
+            transientItem.setStudentName(effectiveName);
+            transientItem.setClassroomId(classroomId);
+            return transientItem;
+        });
         return toView(item, false, "");
     }
 
@@ -136,12 +142,11 @@ public class StudentGoalItemController {
     }
 
     private void verifyGoalClassroomAccess(UserAccount user, Long classroomId) {
-        if (classroomId == null) return;
-        Classroom room = classroomRepository.findById(classroomId).orElse(null);
-        if (room == null) {
-            if ("STUDENT".equalsIgnoreCase(user.getRole())) return;
-            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "ไม่พบห้องเรียน");
+        if (classroomId == null) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "กรุณาระบุห้องเรียน");
         }
+        Classroom room = classroomRepository.findById(classroomId)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "ไม่พบห้องเรียน"));
         if ("STUDENT".equalsIgnoreCase(user.getRole())) {
             if (!classroomStudentRepository.existsByClassroomIdAndStudentId(classroomId, user.getId())) {
                 throw new ResponseStatusException(HttpStatus.FORBIDDEN, "คุณไม่ได้ลงทะเบียนในห้องเรียนนี้");
@@ -163,18 +168,20 @@ public class StudentGoalItemController {
         throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "กรุณาระบุชื่อนักเรียน");
     }
 
-    private StudentGoalItem findOrCreate(Long studentId, String studentName, Long classroomId) {
-        java.util.Optional<StudentGoalItem> found = classroomId == null
-                ? (studentId != null ? goalItemRepository.findFirstByStudentId(studentId) : java.util.Optional.empty())
-                : (studentId != null ? goalItemRepository.findFirstByStudentIdAndClassroomId(studentId, classroomId) : java.util.Optional.empty());
+    private java.util.Optional<StudentGoalItem> findExisting(Long studentId, String studentName, Long classroomId) {
+        java.util.Optional<StudentGoalItem> found = studentId != null
+                ? goalItemRepository.findFirstByStudentIdAndClassroomId(studentId, classroomId)
+                : java.util.Optional.empty();
         if (found.isEmpty()) {
             // Only fall back to name match for legacy rows (studentId == null) to prevent hijacking another student's row.
-            found = (classroomId == null
-                    ? goalItemRepository.findFirstByStudentName(studentName)
-                    : goalItemRepository.findFirstByStudentNameAndClassroomId(studentName, classroomId))
+            found = goalItemRepository.findFirstByStudentNameAndClassroomId(studentName, classroomId)
                     .filter(existing -> studentId == null || existing.getStudentId() == null || studentId.equals(existing.getStudentId()));
         }
-        return found.map(existing -> {
+        return found;
+    }
+
+    private StudentGoalItem findOrCreate(Long studentId, String studentName, Long classroomId) {
+        return findExisting(studentId, studentName, classroomId).map(existing -> {
                     if (studentId != null && existing.getStudentId() == null) {
                         existing.setStudentId(studentId);
                         return goalItemRepository.save(existing);
@@ -213,7 +220,7 @@ public class StudentGoalItemController {
         };
         List<String> unlockedParts = ALL_PARTS.subList(0, stage);
         return new GoalItemView(
-                item.getId(), item.getStudentName(), item.getClassroomId(),
+                item.getId(), item.getStudentId(), item.getStudentName(), item.getClassroomId(),
                 item.getTargetMajor(), item.getItemTheme(), item.getXp(), stage, stageTitle,
                 nextStageXp, progressPercent, item.getHonestTurns(), item.getWeeklyStreak(),
                 unlockedParts, ALL_PARTS, evolved, notice);
@@ -222,7 +229,7 @@ public class StudentGoalItemController {
     public record GoalItemUpdateRequest(String studentName, Long classroomId, String targetMajor, String itemTheme) {}
     public record GoalAwardRequest(String studentName, Long classroomId, int xpDelta, boolean pasted) {}
     public record GoalItemView(
-            Long id, String studentName, Long classroomId, String targetMajor, String itemTheme,
+            Long id, Long studentId, String studentName, Long classroomId, String targetMajor, String itemTheme,
             int xp, int stage, String stageTitle, int nextStageXp, int stageProgressPercent,
             int honestTurns, int weeklyStreak, List<String> unlockedParts, List<String> allParts,
             boolean evolved, String notice) {}

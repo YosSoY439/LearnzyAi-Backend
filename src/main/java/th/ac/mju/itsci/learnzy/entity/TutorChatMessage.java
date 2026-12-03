@@ -36,6 +36,8 @@ public class TutorChatMessage {
 
     private boolean questionPivoted = false;
 
+    private Boolean hiddenByStudent = false;
+
     @Column(nullable = false)
     private LocalDateTime createdAt = LocalDateTime.now();
 
@@ -68,6 +70,9 @@ public class TutorChatMessage {
 
     public boolean isQuestionPivoted() { return questionPivoted; }
     public void setQuestionPivoted(boolean questionPivoted) { this.questionPivoted = questionPivoted; }
+
+    public Boolean getHiddenByStudent() { return hiddenByStudent; }
+    public void setHiddenByStudent(Boolean hiddenByStudent) { this.hiddenByStudent = hiddenByStudent; }
 
     public LocalDateTime getCreatedAt() { return createdAt; }
     public void setCreatedAt(LocalDateTime createdAt) { this.createdAt = createdAt; }

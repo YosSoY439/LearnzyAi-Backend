@@ -357,6 +357,9 @@ public class TeacherStudentController {
         if (!classroomId.equals(joinReq.getClassroomId())) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "คำขอนี้ไม่ได้อยู่ในห้องเรียนที่เลือก");
         }
+        if (!"PENDING".equalsIgnoreCase(joinReq.getStatus())) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "คำขอนี้ถูกดำเนินการไปแล้ว");
+        }
         enrollIfNeeded(classroomId, joinReq.getStudentId());
         joinReq.setStatus("APPROVED");
         joinReq.setReviewedAt(LocalDateTime.now());
@@ -403,6 +406,9 @@ public class TeacherStudentController {
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "ไม่พบคำขอเข้าห้องเรียน"));
         if (!classroomId.equals(joinReq.getClassroomId())) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "คำขอนี้ไม่ได้อยู่ในห้องเรียนที่เลือก");
+        }
+        if (!"PENDING".equalsIgnoreCase(joinReq.getStatus())) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "คำขอนี้ถูกดำเนินการไปแล้ว");
         }
         if (!"PENDING".equalsIgnoreCase(joinReq.getStatus())) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "คำขอนี้ได้รับการดำเนินการไปแล้ว");

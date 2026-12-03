@@ -9,7 +9,6 @@ public interface CourseMaterialRepository extends JpaRepository<CourseMaterial, 
     List<CourseMaterial> findByClassroomId(Long classroomId);
     List<CourseMaterial> findTop2ByClassroomIdOrderByIdAsc(Long classroomId);
     List<CourseMaterial> findByDocumentId(Long documentId);
-    void deleteByClassroomId(Long classroomId);
-    void deleteByClassroomIdAndFileName(Long classroomId, String fileName);
+    void deleteByClassroomIdAndFileNameAndDocumentIdIsNull(Long classroomId, String fileName);
     void deleteByDocumentId(Long documentId);
 }

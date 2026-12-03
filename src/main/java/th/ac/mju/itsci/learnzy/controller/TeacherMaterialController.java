@@ -26,7 +26,6 @@ import th.ac.mju.itsci.learnzy.repository.ClassroomRepository;
 import th.ac.mju.itsci.learnzy.repository.CourseDocumentRepository;
 import th.ac.mju.itsci.learnzy.repository.CourseMaterialRepository;
 import th.ac.mju.itsci.learnzy.repository.FaqCacheEntryRepository;
-import th.ac.mju.itsci.learnzy.repository.StudentMaterialRequestRepository;
 import th.ac.mju.itsci.learnzy.service.AuthService;
 import th.ac.mju.itsci.learnzy.service.MaterialIngestionService;
 
@@ -99,7 +98,7 @@ public class TeacherMaterialController {
             @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authHeader,
             @PathVariable("documentId") Long documentId) {
         UserAccount caller = authService.requireUser(authHeader, "TEACHER", "ADMIN");
-        CourseDocument document = documentRepository.findById(documentId)
+        CourseDocument document = documentRepository.findWithClassroomById(documentId)
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "ไม่พบเอกสาร"));
         authService.verifyClassroomAccess(caller, document.getClassroom());
         return ResponseEntity.ok()
@@ -117,9 +116,7 @@ public class TeacherMaterialController {
             @PathVariable("documentId") Long documentId,
             @RequestBody(required = false) RenameDocumentRequest request) {
         UserAccount caller = authService.requireUser(authHeader, "TEACHER", "ADMIN");
-        CourseDocument document = documentRepository.findById(documentId)
-                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "ไม่พบเอกสาร"));
-        authService.verifyClassroomAccess(caller, document.getClassroom());
+        CourseDocumentRepository.DocumentAccessMeta meta = requireAccessMeta(caller, documentId);
 
         String rawName = request == null || request.fileName() == null ? "" : request.fileName().trim().replaceAll("[\\r\\n]", "");
         if (rawName.isBlank()) {
@@ -130,10 +127,9 @@ public class TeacherMaterialController {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "ชื่อเอกสารยาวเกิน 255 ตัวอักษร");
         }
 
-        String oldFileName = document.getFileName();
-        Long classroomId = document.getClassroom().getId();
-        document.setFileName(newFileName);
-        documentRepository.save(document);
+        String oldFileName = meta.getFileName();
+        Long classroomId = meta.getClassroomId();
+        documentRepository.updateFileNameById(documentId, newFileName);
 
         if (oldFileName != null && !oldFileName.equals(newFileName)) {
             List<CourseMaterial> matchingChunks = materialRepository.findByDocumentId(documentId);
@@ -148,7 +144,7 @@ public class TeacherMaterialController {
             }
         }
         faqCacheRepository.deleteByClassroomId(classroomId);
-        return new DocumentView(document.getId(), document.getFileName(), document.getUploadedAt());
+        return new DocumentView(meta.getId(), newFileName, meta.getUploadedAt());
     }
 
     // Ingest new PDF outside transaction first, then delete the replaced document cleanly.
@@ -158,11 +154,9 @@ public class TeacherMaterialController {
             @PathVariable("documentId") Long documentId,
             @RequestParam("file") MultipartFile file) {
         UserAccount caller = authService.requireUser(authHeader, "TEACHER", "ADMIN");
-        CourseDocument document = documentRepository.findById(documentId)
-                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "ไม่พบเอกสาร"));
-        authService.verifyClassroomAccess(caller, document.getClassroom());
-        Long classroomId = document.getClassroom().getId();
-        String oldFileName = document.getFileName();
+        CourseDocumentRepository.DocumentAccessMeta meta = requireAccessMeta(caller, documentId);
+        Long classroomId = meta.getClassroomId();
+        String oldFileName = meta.getFileName();
 
         int pagesRead = materialIngestionService.uploadAndExtractPdf(classroomId, file);
         materialIngestionService.deleteDocumentAndChunks(documentId, classroomId, oldFileName);
@@ -180,13 +174,21 @@ public class TeacherMaterialController {
             @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authHeader,
             @PathVariable("documentId") Long documentId) {
         UserAccount caller = authService.requireUser(authHeader, "TEACHER", "ADMIN");
-        CourseDocument document = documentRepository.findById(documentId)
-                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "ไม่พบเอกสาร"));
-        authService.verifyClassroomAccess(caller, document.getClassroom());
-        Long classroomId = document.getClassroom().getId();
-        materialIngestionService.deleteDocumentAndChunks(documentId, classroomId, document.getFileName());
+        CourseDocumentRepository.DocumentAccessMeta meta = requireAccessMeta(caller, documentId);
+        Long classroomId = meta.getClassroomId();
+        materialIngestionService.deleteDocumentAndChunks(documentId, classroomId, meta.getFileName());
         faqCacheRepository.deleteByClassroomId(classroomId);
         return Map.of("deleted", true, "documentId", documentId);
+    }
+
+    private CourseDocumentRepository.DocumentAccessMeta requireAccessMeta(UserAccount caller, Long documentId) {
+        CourseDocumentRepository.DocumentAccessMeta meta = documentRepository.findAccessMetaById(documentId)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "ไม่พบเอกสาร"));
+        Classroom roomRef = new Classroom();
+        roomRef.setId(meta.getClassroomId());
+        roomRef.setOwnerTeacherId(meta.getOwnerTeacherId());
+        authService.verifyClassroomAccess(caller, roomRef);
+        return meta;
     }
 
     private void invalidateFaqCache(Long classroomId) {

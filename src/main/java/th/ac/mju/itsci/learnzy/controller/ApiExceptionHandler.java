@@ -1,5 +1,7 @@
 package th.ac.mju.itsci.learnzy.controller;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
@@ -15,6 +17,8 @@ import java.util.Map;
 
 @RestControllerAdvice
 public class ApiExceptionHandler {
+
+    private static final Logger log = LoggerFactory.getLogger(ApiExceptionHandler.class);
 
     @ExceptionHandler(ResponseStatusException.class)
     public ResponseEntity<Map<String, Object>> handleResponseStatusException(
@@ -75,6 +79,18 @@ public class ApiExceptionHandler {
                         "status", HttpStatus.SERVICE_UNAVAILABLE.value(),
                         "error", "Service Unavailable",
                         "message", "ผู้ช่วยสอนใช้เวลาตอบนานกว่าปกติ กรุณากดลองส่งอีกครั้ง"
+                ));
+    }
+
+    @ExceptionHandler(Exception.class)
+    public ResponseEntity<Map<String, Object>> handleUnexpected(Exception exception) {
+        log.error("Unhandled API exception", exception);
+        return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
+                .contentType(MediaType.APPLICATION_JSON)
+                .body(Map.of(
+                        "status", HttpStatus.INTERNAL_SERVER_ERROR.value(),
+                        "error", "Internal Server Error",
+                        "message", "ระบบขัดข้องชั่วคราว กรุณาลองใหม่อีกครั้ง"
                 ));
     }
 }

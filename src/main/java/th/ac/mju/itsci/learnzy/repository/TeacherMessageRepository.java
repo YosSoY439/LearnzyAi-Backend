@@ -87,6 +87,21 @@ public interface TeacherMessageRepository extends JpaRepository<TeacherMessage, 
                                           @Param("studentName") String studentName,
                                           @Param("now") LocalDateTime now);
 
+    @Modifying
+    @Query("update TeacherMessage m set m.readAt = :now where m.classroomId = :classroomId and m.sender = 'STUDENT' " +
+            "and m.readAt is null and (m.unsent = false or m.unsent is null) and (m.deletedByTeacher = false or m.deletedByTeacher is null) " +
+            "and m.studentId = :studentId")
+    int markStudentMessagesReadForTeacherByStudentId(@Param("classroomId") Long classroomId,
+                                                     @Param("studentId") Long studentId,
+                                                     @Param("now") LocalDateTime now);
+
+    @Query("select m.id from TeacherMessage m where m.classroomId = :classroomId and m.sender = 'STUDENT' " +
+            "and (m.unsent = false or m.unsent is null) and (m.deletedByTeacher = false or m.deletedByTeacher is null) " +
+            "and m.studentId = :studentId order by m.createdAt desc")
+    List<Long> findLatestStudentMessageIdsByStudentId(@Param("classroomId") Long classroomId,
+                                                      @Param("studentId") Long studentId,
+                                                      Pageable pageable);
+
     @Query("select m.id from TeacherMessage m where m.classroomId = :classroomId and m.sender = 'STUDENT' " +
             "and (m.unsent = false or m.unsent is null) and (m.deletedByTeacher = false or m.deletedByTeacher is null) " +
             "and lower(m.studentName) = lower(:studentName) order by m.createdAt desc")

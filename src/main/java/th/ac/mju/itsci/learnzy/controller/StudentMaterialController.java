@@ -70,15 +70,15 @@ public class StudentMaterialController {
             @RequestBody(required = false) DocumentRequestBody body) {
         UserAccount user = authService.requireUser(authHeader, "STUDENT", "TEACHER", "ADMIN");
         Long classroomId = body == null ? null : body.classroomId();
-        CourseDocument document = requireVisibleDocument(user, documentId, classroomId);
+        CourseDocumentRepository.DocumentAccessMeta meta = requireVisibleDocumentMeta(user, documentId, classroomId);
         String studentName = resolveAuthenticatedName(user);
         if (!requestRepository.existsByStudentNameAndDocumentId(studentName, documentId)) {
             StudentMaterialRequest request = new StudentMaterialRequest();
             request.setStudentName(studentName);
-            request.setDocument(document);
+            request.setDocument(documentRepository.getReferenceById(documentId));
             requestRepository.save(request);
         }
-        return new DocumentRequestResponse(documentId, document.getFileName(), true);
+        return new DocumentRequestResponse(documentId, meta.getFileName(), true);
     }
 
     @GetMapping("/{documentId}/view")
@@ -86,7 +86,7 @@ public class StudentMaterialController {
             @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authHeader,
             @PathVariable("documentId") Long documentId) {
         UserAccount user = authService.requireUser(authHeader, "STUDENT", "TEACHER", "ADMIN");
-        CourseDocument document = documentRepository.findById(documentId)
+        CourseDocument document = documentRepository.findWithClassroomById(documentId)
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "ไม่พบเอกสาร"));
         verifyRoomMembership(user, document.getClassroom());
         return ResponseEntity.ok()
@@ -98,14 +98,18 @@ public class StudentMaterialController {
                 .body(document.getFileData());
     }
 
-    private CourseDocument requireVisibleDocument(UserAccount user, Long documentId, Long classroomId) {
-        CourseDocument document = documentRepository.findById(documentId)
+    private CourseDocumentRepository.DocumentAccessMeta requireVisibleDocumentMeta(
+            UserAccount user, Long documentId, Long classroomId) {
+        CourseDocumentRepository.DocumentAccessMeta meta = documentRepository.findAccessMetaById(documentId)
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "ไม่พบเอกสาร"));
-        if (classroomId != null && !classroomId.equals(document.getClassroom().getId())) {
+        if (classroomId != null && !classroomId.equals(meta.getClassroomId())) {
             throw new ResponseStatusException(HttpStatus.NOT_FOUND, "ไม่พบเอกสารในวิชานี้");
         }
-        verifyRoomMembership(user, document.getClassroom());
-        return document;
+        Classroom roomRef = new Classroom();
+        roomRef.setId(meta.getClassroomId());
+        roomRef.setOwnerTeacherId(meta.getOwnerTeacherId());
+        verifyRoomMembership(user, roomRef);
+        return meta;
     }
 
     private void verifyRoomMembership(UserAccount user, Classroom classroom) {

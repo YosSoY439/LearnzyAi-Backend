@@ -214,6 +214,7 @@ public class SchoolUserController {
 
     // 6. แก้ไขข้อมูลนักเรียน (ชื่อ / รหัสนักเรียน / ระดับชั้น)
     @PutMapping("/students/{studentId}")
+    @Transactional
     public StudentView updateStudent(
             @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authHeader,
             @PathVariable("studentId") Long studentId,
@@ -248,7 +249,11 @@ public class SchoolUserController {
                     throw new ResponseStatusException(HttpStatus.CONFLICT, "PIN " + cleanCode + " ถูกใช้งานแล้ว กรุณาใช้ PIN อื่น");
                 }
             }
-            student.setStudentCode(cleanCode);
+            String prevCode = student.getStudentCode() == null ? "" : student.getStudentCode().trim();
+            if (!prevCode.equals(cleanCode)) {
+                student.setTokenVersion(student.getTokenVersion() + 1);
+            }
+            student.setStudentCode(cleanCode.isBlank() ? null : cleanCode);
         }
         if (request.gradeLevel() != null && !request.gradeLevel().isBlank()) {
             String cleanGrade = request.gradeLevel().trim();

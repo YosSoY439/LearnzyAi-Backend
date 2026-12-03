@@ -13,6 +13,9 @@ import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.web.server.ResponseStatusException;
 import th.ac.mju.itsci.learnzy.controller.ChatbotController;
 import th.ac.mju.itsci.learnzy.controller.SchoolController;
+import th.ac.mju.itsci.learnzy.controller.StudentEngagementController;
+import th.ac.mju.itsci.learnzy.controller.StudentGoalItemController;
+import th.ac.mju.itsci.learnzy.controller.TeacherMaterialController;
 import th.ac.mju.itsci.learnzy.entity.Classroom;
 import th.ac.mju.itsci.learnzy.entity.CourseDocument;
 import th.ac.mju.itsci.learnzy.entity.CourseMaterial;
@@ -170,8 +173,14 @@ class LearnZySecurityAndCoreUnitTests {
         room.setId(5L);
         when(classroomRepo.findById(5L)).thenReturn(Optional.of(room));
 
+        org.springframework.transaction.support.TransactionTemplate txTemplate = new org.springframework.transaction.support.TransactionTemplate() {
+            @Override
+            public void executeWithoutResult(java.util.function.Consumer<org.springframework.transaction.TransactionStatus> action) {
+                action.accept(null);
+            }
+        };
         MaterialIngestionService service = new MaterialIngestionService(
-                classroomRepo, materialRepo, docRepo, reqRepo, faqRepo, geminiService, objectMapper);
+                classroomRepo, materialRepo, docRepo, reqRepo, faqRepo, geminiService, objectMapper, txTemplate);
 
         MockMultipartFile corruptFile = new MockMultipartFile(
                 "file", "bad.pdf", "application/pdf", "%PDF-1.4\nnot-a-real-pdf-structure".getBytes(StandardCharsets.UTF_8));
@@ -218,8 +227,14 @@ class LearnZySecurityAndCoreUnitTests {
             pdfBytes = out.toByteArray();
         }
 
+        org.springframework.transaction.support.TransactionTemplate txTemplate = new org.springframework.transaction.support.TransactionTemplate() {
+            @Override
+            public void executeWithoutResult(java.util.function.Consumer<org.springframework.transaction.TransactionStatus> action) {
+                action.accept(null);
+            }
+        };
         MaterialIngestionService service = new MaterialIngestionService(
-                classroomRepo, materialRepo, docRepo, reqRepo, faqRepo, geminiService, objectMapper);
+                classroomRepo, materialRepo, docRepo, reqRepo, faqRepo, geminiService, objectMapper, txTemplate);
         MockMultipartFile validFile = new MockMultipartFile("file", "physics.pdf", "application/pdf", pdfBytes);
 
         int chunks = service.uploadAndExtractPdf(6L, validFile);
@@ -385,8 +400,69 @@ class LearnZySecurityAndCoreUnitTests {
 
         assertEquals("โรงเรียนใหม่", saved.schoolName());
         assertEquals("โรงเรียนใหม่", admin.getSchoolName());
-        assertEquals("โรงเรียนใหม่", teacher.getSchoolName());
         assertEquals("โรงเรียนใหม่", room.getSchoolName());
+        verify(classroomRepo).updateAllSchoolName("โรงเรียนใหม่");
+        verify(userRepo).updateAllSchoolName("โรงเรียนใหม่");
+    }
+
+    @Test
+    void engagementAndGoalControllersRejectNullClassroomId() {
+        AuthService authService = mock(AuthService.class);
+        UserAccount student = user(50L, "STUDENT", "โรงเรียน ก");
+        student.setDisplayName("น้องทดสอบ");
+        when(authService.requireUser(any(), any(String[].class))).thenReturn(student);
+
+        StudentEngagementController engagementController = new StudentEngagementController(
+                mock(StudentActivityRepository.class),
+                mock(th.ac.mju.itsci.learnzy.repository.TeacherMessageRepository.class),
+                mock(ClassroomRepository.class),
+                mock(ClassroomStudentRepository.class),
+                mock(UserAccountRepository.class),
+                new BehaviorRiskService(),
+                authService,
+                objectMapper);
+        var actReq = new StudentEngagementController.ActivityRequest(
+                "น้องทดสอบ", "ม.5", 0, 0, 0, 0, 0, 10, null, 0, 0, 0, 0, null, null, null);
+        assertEquals(HttpStatus.BAD_REQUEST,
+                assertThrows(ResponseStatusException.class,
+                        () -> engagementController.saveActivity("Bearer stu", actReq)).getStatusCode());
+
+        StudentGoalItemController goalController = new StudentGoalItemController(
+                mock(StudentGoalItemRepository.class),
+                mock(ClassroomRepository.class),
+                mock(ClassroomStudentRepository.class),
+                authService);
+        assertEquals(HttpStatus.BAD_REQUEST,
+                assertThrows(ResponseStatusException.class,
+                        () -> goalController.getGoalItem("Bearer stu", "น้องทดสอบ", null)).getStatusCode());
+    }
+
+    @Test
+    void teacherMaterialViewUsesJoinFetchQueryForOpenInViewFalseSafety() {
+        CourseDocumentRepository docRepo = mock(CourseDocumentRepository.class);
+        AuthService authService = mock(AuthService.class);
+        UserAccount teacher = user(10L, "TEACHER", "โรงเรียน ก");
+        Classroom room = new Classroom();
+        room.setId(5L);
+        room.setOwnerTeacherId(10L);
+        th.ac.mju.itsci.learnzy.entity.CourseDocument doc = new th.ac.mju.itsci.learnzy.entity.CourseDocument();
+        doc.setId(99L);
+        doc.setFileName("lesson.pdf");
+        doc.setFileData(new byte[]{1, 2, 3});
+        doc.setClassroom(room);
+        when(authService.requireUser("Bearer t", "TEACHER", "ADMIN")).thenReturn(teacher);
+        when(docRepo.findWithClassroomById(99L)).thenReturn(Optional.of(doc));
+
+        TeacherMaterialController controller = new TeacherMaterialController(
+                mock(ClassroomRepository.class),
+                mock(th.ac.mju.itsci.learnzy.repository.CourseMaterialRepository.class),
+                docRepo,
+                mock(th.ac.mju.itsci.learnzy.service.MaterialIngestionService.class),
+                mock(FaqCacheEntryRepository.class),
+                authService);
+        var res = controller.viewDocument("Bearer t", 99L);
+        assertEquals(HttpStatus.OK, res.getStatusCode());
+        verify(docRepo).findWithClassroomById(99L);
     }
 
     @Test

@@ -280,16 +280,22 @@ public class TeacherAnalyticsController {
         Map<Long, StudentActivity> activityByStudentId = new HashMap<>();
         Map<String, StudentActivity> activityByName = new HashMap<>();
         for (StudentActivity a : roomActivities) {
-            if (a.getStudentId() != null) activityByStudentId.putIfAbsent(a.getStudentId(), a);
-            if (a.getStudentName() != null) activityByName.putIfAbsent(a.getStudentName().toLowerCase(), a);
+            if (a.getStudentId() != null) {
+                activityByStudentId.putIfAbsent(a.getStudentId(), a);
+            } else if (a.getStudentName() != null) {
+                activityByName.putIfAbsent(a.getStudentName().trim().toLowerCase(), a);
+            }
         }
 
         List<StudentGoalItem> goalItems = goalItemRepository.findByClassroomIdOrderByXpDesc(classroomId);
         Map<Long, StudentGoalItem> goalByStudentId = new HashMap<>();
         Map<String, StudentGoalItem> goalByName = new HashMap<>();
         for (StudentGoalItem g : goalItems) {
-            if (g.getStudentId() != null) goalByStudentId.putIfAbsent(g.getStudentId(), g);
-            if (g.getStudentName() != null) goalByName.putIfAbsent(g.getStudentName().toLowerCase(), g);
+            if (g.getStudentId() != null) {
+                goalByStudentId.putIfAbsent(g.getStudentId(), g);
+            } else if (g.getStudentName() != null) {
+                goalByName.putIfAbsent(g.getStudentName().trim().toLowerCase(), g);
+            }
         }
 
         StringBuilder csv = new StringBuilder();
@@ -299,13 +305,17 @@ public class TeacherAnalyticsController {
         for (ClassroomStudent enrollment : enrollments) {
             UserAccount student = studentById.get(enrollment.getStudentId());
             if (student == null) continue;
-            String lowerName = student.getDisplayName() == null ? "" : student.getDisplayName().toLowerCase();
+            String lowerName = student.getDisplayName() == null ? "" : student.getDisplayName().trim().toLowerCase();
             StudentActivity act = activityByStudentId.getOrDefault(student.getId(), activityByName.get(lowerName));
             StudentGoalItem goal = goalByStudentId.getOrDefault(student.getId(), goalByName.get(lowerName));
 
-            Map<String, Integer> prog = act == null ? Map.of() : parseProgress(act.getProgressByTopicJson());
-            int avgProg = prog.isEmpty() ? 0
-                    : (int) Math.round(prog.values().stream().mapToInt(Integer::intValue).average().orElse(0.0));
+            Map<String, Integer> rawProg = act == null ? Map.of() : parseProgress(act.getProgressByTopicJson());
+            List<Integer> allowedScores = rawProg.entrySet().stream()
+                    .filter(e -> ChatbotController.isTopicAllowedForClassroom(e.getKey(), classroom))
+                    .map(Map.Entry::getValue)
+                    .toList();
+            int avgProg = allowedScores.isEmpty() ? 0
+                    : (int) Math.round(allowedScores.stream().mapToInt(Integer::intValue).average().orElse(0.0));
 
             csv.append(csvCell(student.getStudentCode())).append(',')
                     .append(csvCell(student.getDisplayName())).append(',')

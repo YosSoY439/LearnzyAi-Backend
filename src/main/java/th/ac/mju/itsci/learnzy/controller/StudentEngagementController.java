@@ -110,6 +110,30 @@ public class StudentEngagementController {
                     : activityRepository.findFirstByStudentNameAndClassroomId(effectiveName, request.classroomId()))
                     .filter(existing -> studentId == null || existing.getStudentId() == null || studentId.equals(existing.getStudentId()));
         }
+        if (isStudent && found.isPresent() && found.get().getStudentId() != null) {
+            StudentActivity existing = found.get();
+            long cappedActive = Math.min(request.activeSeconds(), existing.getActiveSeconds() + 3_600L);
+            LocalDateTime now = LocalDateTime.now();
+            activityRepository.updateStudentHeartbeat(
+                    existing.getId(),
+                    request.pasteCount(),
+                    request.editCount(),
+                    deleteCount,
+                    request.answerCount(),
+                    tabSwitchCount,
+                    cappedActive,
+                    hintRequestCount,
+                    now);
+            existing.setPasteCount(Math.max(existing.getPasteCount(), request.pasteCount()));
+            existing.setEditCount(Math.max(existing.getEditCount(), request.editCount()));
+            existing.setDeleteCount(Math.max(existing.getDeleteCount(), deleteCount));
+            existing.setAnswerCount(Math.max(existing.getAnswerCount(), request.answerCount()));
+            existing.setTabSwitchCount(Math.max(existing.getTabSwitchCount(), tabSwitchCount));
+            existing.setActiveSeconds(Math.max(existing.getActiveSeconds(), cappedActive));
+            existing.setHintRequestCount(Math.max(existing.getHintRequestCount(), hintRequestCount));
+            existing.setUpdatedAt(now);
+            return activityView(existing);
+        }
         StudentActivity activity = found.orElseGet(StudentActivity::new);
         if (isStudent) {
             activity.setStudentId(user.getId());
@@ -165,7 +189,7 @@ public class StudentEngagementController {
                 }
             } catch (Exception ignored) { }
         }
-        if (request.hintSequence() != null && !request.hintSequence().isEmpty()) {
+        if (!isStudent && request.hintSequence() != null && !request.hintSequence().isEmpty()) {
             try {
                 List<Map<String, Object>> existingHints = new ArrayList<>(parseHintList(activity.getHintSequenceJson()));
                 if (request.hintSequence().size() > existingHints.size()) {
@@ -384,7 +408,9 @@ public class StudentEngagementController {
         UserAccount caller = authService.requireUser(authHeader, "TEACHER", "ADMIN");
         validateMessage(request);
         verifyClassroomTeachingOwner(caller, request.classroomId());
-        Long targetStudentId = resolveEnrolledStudentIdByName(request.classroomId(), request.studentName().trim());
+        Long targetStudentId = request.studentId() != null
+                ? request.studentId()
+                : resolveEnrolledStudentIdByName(request.classroomId(), request.studentName().trim());
         TeacherMessage reply = new TeacherMessage();
         reply.setStudentId(targetStudentId);
         reply.setStudentName(request.studentName().trim());
@@ -399,6 +425,7 @@ public class StudentEngagementController {
     public MessageView teacherReplyWithAttachment(
             @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authHeader,
             @RequestParam("studentName") String studentName,
+            @RequestParam(name = "studentId", required = false) Long studentId,
             @RequestParam(name = "gradeLevel", required = false, defaultValue = "") String gradeLevel,
             @RequestParam("classroomId") Long classroomId,
             @RequestParam(name = "message", required = false, defaultValue = "") String message,
@@ -406,7 +433,9 @@ public class StudentEngagementController {
         UserAccount caller = authService.requireUser(authHeader, "TEACHER", "ADMIN");
         requireStudentName(studentName);
         verifyClassroomTeachingOwner(caller, classroomId);
-        Long targetStudentId = resolveEnrolledStudentIdByName(classroomId, studentName.trim());
+        Long targetStudentId = studentId != null
+                ? studentId
+                : resolveEnrolledStudentIdByName(classroomId, studentName.trim());
         TeacherMessage reply = buildAttachmentMessage(
                 targetStudentId, studentName.trim(), gradeLevel, classroomId, "TEACHER", message, file);
         return messageView(teacherMessageRepository.save(reply));
@@ -441,17 +470,31 @@ public class StudentEngagementController {
                         classroomId, caller.getId(), studentName, now);
             }
         } else {
-            requireStudentName(request.studentName());
-            String studentName = request.studentName().trim();
-            if (markUnread) {
-                List<Long> latestIds = teacherMessageRepository.findLatestStudentMessageIds(
-                        classroomId, studentName, PageRequest.of(0, 1));
-                if (!latestIds.isEmpty()) {
-                    updated = teacherMessageRepository.markMessageUnreadById(latestIds.get(0));
+            verifyClassroomTeachingOwner(caller, classroomId);
+            if (request.studentId() != null) {
+                if (markUnread) {
+                    List<Long> latestIds = teacherMessageRepository.findLatestStudentMessageIdsByStudentId(
+                            classroomId, request.studentId(), PageRequest.of(0, 1));
+                    if (!latestIds.isEmpty()) {
+                        updated = teacherMessageRepository.markMessageUnreadById(latestIds.get(0));
+                    }
+                } else {
+                    updated = teacherMessageRepository.markStudentMessagesReadForTeacherByStudentId(
+                            classroomId, request.studentId(), now);
                 }
             } else {
-                updated = teacherMessageRepository.markStudentMessagesReadForTeacher(
-                        classroomId, studentName, now);
+                requireStudentName(request.studentName());
+                String studentName = request.studentName().trim();
+                if (markUnread) {
+                    List<Long> latestIds = teacherMessageRepository.findLatestStudentMessageIds(
+                            classroomId, studentName, PageRequest.of(0, 1));
+                    if (!latestIds.isEmpty()) {
+                        updated = teacherMessageRepository.markMessageUnreadById(latestIds.get(0));
+                    }
+                } else {
+                    updated = teacherMessageRepository.markStudentMessagesReadForTeacher(
+                            classroomId, studentName, now);
+                }
             }
         }
         return Map.of(
@@ -507,12 +550,7 @@ public class StudentEngagementController {
             }
             msg.setDeletedByStudent(true);
         } else {
-            if (msg.getClassroomId() == null) {
-                throw new ResponseStatusException(HttpStatus.FORBIDDEN, "ไม่มีสิทธิ์เข้าถึงข้อความนี้");
-            }
-            Classroom room = classroomRepository.findById(msg.getClassroomId())
-                    .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "ไม่พบห้องเรียน"));
-            authService.verifyClassroomAccess(caller, room);
+            verifyClassroomTeachingOwner(caller, msg.getClassroomId());
             msg.setDeletedByTeacher(true);
         }
         teacherMessageRepository.save(msg);
@@ -621,6 +659,10 @@ public class StudentEngagementController {
     }
 
     private boolean isStudentMessageOwner(UserAccount student, TeacherMessage msg) {
+        if (msg.getClassroomId() == null
+                || !classroomStudentRepository.existsByClassroomIdAndStudentId(msg.getClassroomId(), student.getId())) {
+            return false;
+        }
         if (msg.getStudentId() != null) {
             return student.getId().equals(msg.getStudentId());
         }
@@ -641,12 +683,11 @@ public class StudentEngagementController {
     }
 
     private void verifyActivityClassroomAccess(UserAccount user, Long classroomId) {
-        if (classroomId == null) return;
-        Classroom room = classroomRepository.findById(classroomId).orElse(null);
-        if (room == null) {
-            if ("STUDENT".equalsIgnoreCase(user.getRole())) return;
-            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "ไม่พบห้องเรียน");
+        if (classroomId == null) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "กรุณาระบุห้องเรียน");
         }
+        Classroom room = classroomRepository.findById(classroomId)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "ไม่พบห้องเรียน"));
         if ("STUDENT".equalsIgnoreCase(user.getRole())) {
             if (!classroomStudentRepository.existsByClassroomIdAndStudentId(classroomId, user.getId())) {
                 throw new ResponseStatusException(HttpStatus.FORBIDDEN, "คุณไม่ได้ลงทะเบียนในห้องเรียนนี้");
@@ -788,6 +829,7 @@ public class StudentEngagementController {
         if (Boolean.TRUE.equals(message.getUnsent())) {
             return new MessageView(
                     message.getId(),
+                    message.getStudentId(),
                     message.getStudentName(),
                     trim(message.getGradeLevel()),
                     message.getClassroomId(),
@@ -806,6 +848,7 @@ public class StudentEngagementController {
         boolean hasAttachment = message.getAttachmentName() != null && !message.getAttachmentName().isBlank();
         return new MessageView(
                 message.getId(),
+                message.getStudentId(),
                 message.getStudentName(),
                 trim(message.getGradeLevel()),
                 message.getClassroomId(),
@@ -826,6 +869,7 @@ public class StudentEngagementController {
         if (message.isUnsent()) {
             return new MessageView(
                     message.getId(),
+                    message.getStudentId(),
                     message.getStudentName(),
                     trim(message.getGradeLevel()),
                     message.getClassroomId(),
@@ -844,6 +888,7 @@ public class StudentEngagementController {
         boolean hasAttachment = message.getAttachmentData() != null && message.getAttachmentData().length > 0;
         return new MessageView(
                 message.getId(),
+                message.getStudentId(),
                 message.getStudentName(),
                 trim(message.getGradeLevel()),
                 message.getClassroomId(),
@@ -877,9 +922,17 @@ public class StudentEngagementController {
             List<String> riskFlags,
             List<Map<String, Object>> hintSequence,
             Map<String, Integer> progressByTopic) {}
-    public record TeacherChatRequest(String studentName, String gradeLevel, String message, Long classroomId) {}
-    public record ReadReceiptRequest(Long classroomId, String studentName, Boolean markUnread) {}
-    public record MessageView(Long id, String studentName, String gradeLevel, Long classroomId, String sender,
+    public record TeacherChatRequest(String studentName, String gradeLevel, String message, Long classroomId, Long studentId) {
+        public TeacherChatRequest(String studentName, String gradeLevel, String message, Long classroomId) {
+            this(studentName, gradeLevel, message, classroomId, null);
+        }
+    }
+    public record ReadReceiptRequest(Long classroomId, String studentName, Boolean markUnread, Long studentId) {
+        public ReadReceiptRequest(Long classroomId, String studentName, Boolean markUnread) {
+            this(classroomId, studentName, markUnread, null);
+        }
+    }
+    public record MessageView(Long id, Long studentId, String studentName, String gradeLevel, Long classroomId, String sender,
                               String messageText, boolean hasAttachment, String attachmentName, String attachmentKind,
                               String attachmentMimeType, String attachmentPreviewUrl, LocalDateTime createdAt,
                               LocalDateTime readAt, boolean unsent, LocalDateTime unsentAt) {}

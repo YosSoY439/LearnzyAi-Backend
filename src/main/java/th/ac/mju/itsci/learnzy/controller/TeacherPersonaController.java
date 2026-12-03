@@ -130,7 +130,10 @@ public class TeacherPersonaController {
         AiPersona persona = new AiPersona();
         persona.setName(name);
         persona.setInstructions(instructions);
-        String validatedAvatar = authService.validateAvatarData(request.avatarData());
+        String rawAvatar = request.avatarData() == null ? "" : request.avatarData().trim();
+        String validatedAvatar = (rawAvatar.startsWith("/personas/") && rawAvatar.endsWith(".svg") && !rawAvatar.contains(".."))
+                ? rawAvatar
+                : authService.validateAvatarData(rawAvatar);
         persona.setAvatarData(validatedAvatar.isEmpty() ? null : validatedAvatar);
         persona.setActive(true);
         persona.setClassroom(classroom);
@@ -164,7 +167,10 @@ public class TeacherPersonaController {
         }
         persona.setName(request.name().trim());
         persona.setInstructions(request.instructions().trim());
-        String validatedAvatar = authService.validateAvatarData(request.avatarData());
+        String rawAvatar = request.avatarData() == null ? "" : request.avatarData().trim();
+        String validatedAvatar = (rawAvatar.startsWith("/personas/") && rawAvatar.endsWith(".svg") && !rawAvatar.contains(".."))
+                ? rawAvatar
+                : authService.validateAvatarData(rawAvatar);
         persona.setAvatarData(validatedAvatar.isEmpty() ? null : validatedAvatar);
         personaRepository.save(persona);
         faqCacheRepository.deleteByClassroomId(classroom.getId());

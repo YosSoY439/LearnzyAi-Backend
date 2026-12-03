@@ -347,8 +347,9 @@ class LearnZyFeatureTests {
                         assertNotNull(savedRoom.getJoinCode());
                         assertEquals(6, savedRoom.getJoinCode().length());
 
+                        String expectedCode = "68" + suffix.substring(suffix.length() - 3);
                         String csv = "รหัส, ชื่อ-นามสกุล, ความสนใจ\n"
-                                        + "6801" + suffix.substring(suffix.length() - 3) + ", น้องเอ-" + suffix
+                                        + expectedCode + ", น้องเอ-" + suffix
                                         + ", ฟุตบอล\n"
                                         + "น้องบี-" + suffix + "\n";
 
@@ -367,30 +368,25 @@ class LearnZyFeatureTests {
                         assertEquals(2, bulkResult.addedCount());
                         assertEquals(2, bulkResult.enrolledStudents().size());
 
-                        Map<String, Object> joinInfo = authController
-                                        .lookupClassroomByJoinCode(savedRoom.getJoinCode());
-                        @SuppressWarnings("unchecked")
-                        Map<String, Object> joinClassroom = (Map<String, Object>) joinInfo.get("classroom");
-                        assertEquals(savedRoom.getId(), ((Number) joinClassroom.get("id")).longValue());
-                        @SuppressWarnings("unchecked")
-                        List<Map<String, Object>> foundStudents = (List<Map<String, Object>>) joinInfo.get("students");
-                        joinStudents = foundStudents;
-                        assertEquals(2, joinStudents.size());
+                        joinStudents = bulkResult.enrolledStudents().stream()
+                                        .map(s -> Map.<String, Object>of("id", s.id()))
+                                        .toList();
 
-                        Map<String, Object> studentWithPin = joinStudents.stream()
-                                        .filter(s -> Boolean.TRUE.equals(s.get("requiresCode")))
+                        Long pinStudentId = bulkResult.enrolledStudents().stream()
+                                        .filter(s -> expectedCode.equals(s.studentCode()))
                                         .findFirst()
-                                        .orElseThrow();
-                        Long pinStudentId = ((Number) studentWithPin.get("id")).longValue();
-                        String expectedCode = "6801" + suffix.substring(suffix.length() - 3);
+                                        .orElseThrow()
+                                        .id();
 
-                        // Wrong PIN rejected
-                        assertThrows(ResponseStatusException.class, () -> authController.studentEnter(
-                                        new AuthController.StudentEnterRequest(pinStudentId, "00000")));
-                        // Correct PIN accepted
-                        AuthService.AuthResult pinLogin = authController.studentEnter(
-                                        new AuthController.StudentEnterRequest(pinStudentId, expectedCode));
-                        assertNotNull(pinLogin.token());
+                        // Wrong PIN returns NEW_PIN (does not issue token)
+                        Map<String, Object> wrongPinRes = authController.studentPinEnter(
+                                        new AuthController.StudentPinEnterRequest("00000", null));
+                        assertEquals("NEW_PIN", wrongPinRes.get("status"));
+                        // Correct PIN logs in and issues token
+                        Map<String, Object> pinLogin = authController.studentPinEnter(
+                                        new AuthController.StudentPinEnterRequest(expectedCode, null));
+                        assertEquals("LOGGED_IN", pinLogin.get("status"));
+                        assertNotNull(pinLogin.get("token"));
 
                         // Transcript persistence & CSV export
                         StudentActivity activity = new StudentActivity();
@@ -752,12 +748,15 @@ class LearnZyFeatureTests {
                                                                         createdRoom.getId())));
                         assertEquals(403, adminDenied.getStatusCode().value());
 
-                        // ครูเจ้าของห้องสามารถส่งไฟล์ PDF ให้นักเรียนได้ และนักเรียนเปิดดาวน์โหลดได้
+                        // ครูเจ้าของห้องสามารถส่งไฟล์ PDF ให้นักเรียนที่อยู่ในห้องได้ และนักเรียนเปิดดาวน์โหลดได้
+                        teacherStudentController.addStudentToClassroom(
+                                        ownerBearer, createdRoom.getId(),
+                                        new TeacherStudentController.EnrollStudentRequest(student.id(), null, null, null, null));
                         MockMultipartFile pdfFile = new MockMultipartFile(
                                         "file", "sheet1.pdf", "application/pdf",
                                         "%PDF-1.4 sample".getBytes(StandardCharsets.UTF_8));
                         StudentEngagementController.MessageView sent = engagementController.teacherReplyWithAttachment(
-                                        ownerBearer, student.displayName(), "ม.5", createdRoom.getId(),
+                                        ownerBearer, student.displayName(), student.id(), "ม.5", createdRoom.getId(),
                                         "ส่งใบงานให้ครับ", pdfFile);
                         assertTrue(sent.hasAttachment());
                         assertEquals("DOCUMENT", sent.attachmentKind());

@@ -66,93 +66,17 @@ public class AuthController {
             return authService.login(null, null);
         }
         if (request.username() != null && !request.username().isBlank()) {
-            rateLimitService.checkLoginQuota("user:" + request.username().trim().toLowerCase());
+            rateLimitService.checkLoginQuota(clientIp + ":" + request.username().trim().toLowerCase());
         }
         return authService.login(request.username(), request.password());
     }
 
-    // ค้นหาห้องเรียนด้วยรหัสเข้าห้อง 6 หลัก (Join Code / QR Code) และคืนรายชื่อนักเรียนในห้องนั้น
-    @GetMapping("/join/{joinCode}")
-    public Map<String, Object> lookupClassroomByJoinCode(@PathVariable("joinCode") String joinCode,
-                                                         HttpServletRequest httpRequest) {
-        rateLimitService.checkLoginQuota("join:" + clientIpOf(httpRequest));
-        if (joinCode == null || joinCode.isBlank()) {
-            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "กรุณากรอกรหัสเข้าห้องเรียน");
-        }
-        Classroom room = classroomRepository.findByJoinCodeIgnoreCase(joinCode.trim())
-                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "ไม่พบห้องเรียนที่ใช้รหัส " + joinCode.trim().toUpperCase()));
-
-        Set<Long> enrolledIds = classroomStudentRepository.findByClassroomIdOrderByEnrolledAtDesc(room.getId()).stream()
-                .map(ClassroomStudent::getStudentId)
-                .collect(Collectors.toSet());
-
-        List<Map<String, Object>> students = enrolledIds.isEmpty()
-                ? List.of()
-                : userRepository.findAllById(enrolledIds).stream()
-                        .filter(s -> "STUDENT".equalsIgnoreCase(s.getRole()))
-                        .sorted(Comparator.comparing(UserAccount::getDisplayName, String.CASE_INSENSITIVE_ORDER))
-                        .map(student -> Map.<String, Object>of(
-                                "id", student.getId(),
-                                "displayName", student.getDisplayName(),
-                                "gradeLevel", student.getGradeLevel() == null ? "" : student.getGradeLevel(),
-                                "requiresCode", student.getStudentCode() != null && !student.getStudentCode().isBlank()
-                        ))
-                        .toList();
-
-        return Map.of(
-                "classroom", Map.of(
-                        "id", room.getId(),
-                        "joinCode", room.getJoinCode() == null ? "" : room.getJoinCode(),
-                        "subjectName", room.getSubjectName(),
-                        "gradeLevel", room.getGradeLevel() == null ? "" : room.getGradeLevel(),
-                        "roomName", room.getRoomName() == null ? "" : room.getRoomName(),
-                        "teacherName", room.getTeacherName() == null ? "ครูประจำวิชา" : room.getTeacherName(),
-                        "schoolName", room.getSchoolName() == null ? "" : room.getSchoolName(),
-                        "locked", room.isLocked()
-                ),
-                "students", students
-        );
-    }
-
-    public Map<String, Object> lookupClassroomByJoinCode(String joinCode) {
-        return lookupClassroomByJoinCode(joinCode, null);
-    }
-
-    // คืนรายชื่อนักเรียนเฉพาะห้องเรียนที่ระบุ joinCode เพื่อไม่เปิดเผยรายชื่อนักเรียนทั้งระบบต่อสาธารณะ
-    @GetMapping("/students")
-    public List<Map<String, Object>> listStudentsForEntry(
-            @RequestParam(name = "joinCode", required = false) String joinCode,
-            HttpServletRequest httpRequest) {
-        if (joinCode == null || joinCode.isBlank()) {
-            return List.of();
-        }
-        @SuppressWarnings("unchecked")
-        List<Map<String, Object>> students = (List<Map<String, Object>>) lookupClassroomByJoinCode(joinCode, httpRequest).get("students");
-        return students == null ? List.of() : students;
-    }
-
-    // เข้าสู่ระบบในฐานะนักเรียน (หากนักเรียนมีรหัสนักเรียน/PIN ระบบจะตรวจสอบเพื่อป้องกันการสวมรอย)
-    @PostMapping("/student-enter")
-    public AuthService.AuthResult studentEnter(@RequestBody(required = false) StudentEnterRequest request,
-                                               HttpServletRequest httpRequest) {
-        String ip = clientIpOf(httpRequest);
-        rateLimitService.checkLoginQuota("stu:" + ip);
-        if (request == null) {
-            return authService.enterAsStudent(null, null, true);
-        }
-        return authService.enterAsStudent(request.studentId(), request.studentCode(), true);
-    }
-
-    public AuthService.AuthResult studentEnter(StudentEnterRequest request) {
-        return studentEnter(request, null);
-    }
-
-    // เข้าสู่ระบบนักเรียนด้วยรหัสนักเรียน/PIN โดยตรง (ใช้ได้แม้ยังไม่ได้อยู่ในห้องเรียนใด)
-    @PostMapping("/student-enter-code")
-    public AuthService.AuthResult studentEnterByCode(@RequestBody(required = false) StudentCodeLoginRequest request,
-                                                     HttpServletRequest httpRequest) {
-        rateLimitService.checkLoginQuota("stucode:" + clientIpOf(httpRequest));
-        return authService.enterAsStudentByCode(request == null ? null : request.studentCode());
+    @PostMapping("/logout")
+    @Transactional
+    public Map<String, Object> logout(
+            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authHeader) {
+        authService.resolveUser(authHeader).ifPresent(authService::revokeTokens);
+        return Map.of("loggedOut", true);
     }
 
     // ตรวจสอบ PIN นักเรียน: ถ้ามีบัญชีอยู่แล้ว -> เข้าสู่ระบบทันที (พร้อมเข้าห้อง/ส่งคำขอถ้ามี joinCode), ถ้ายังไม่มี -> ให้กรอกชื่อและระดับชั้น
@@ -160,7 +84,7 @@ public class AuthController {
     @Transactional
     public Map<String, Object> studentPinEnter(@RequestBody(required = false) StudentPinEnterRequest request,
                                                HttpServletRequest httpRequest) {
-        rateLimitService.checkLoginQuota("stupin:" + clientIpOf(httpRequest));
+        rateLimitService.checkLoginQuota(clientIpOf(httpRequest));
         String cleanPin = normalizeStudentPin(request == null ? null : request.pin());
         List<UserAccount> matches = userRepository.findByRoleAndStudentCodeIgnoreCase("STUDENT", cleanPin);
         if (matches.isEmpty()) {
@@ -168,7 +92,7 @@ public class AuthController {
         }
         if (matches.size() > 1) {
             throw new ResponseStatusException(HttpStatus.CONFLICT,
-                    "พบ PIN นี้ซ้ำกันในระบบ กรุณาติดต่อครูผู้สอนหรือใช้รหัสห้องเรียนเลือกชื่อของคุณ");
+                    "พบ PIN นี้ซ้ำกันในระบบ กรุณาติดต่อครูผู้สอน");
         }
         UserAccount student = matches.get(0);
         AuthService.AuthResult auth = authService.enterAsStudent(student.getId());
@@ -184,7 +108,7 @@ public class AuthController {
     @Transactional
     public Map<String, Object> studentPinRegister(@RequestBody(required = false) StudentPinRegisterRequest request,
                                                   HttpServletRequest httpRequest) {
-        rateLimitService.checkLoginQuota("stupinreg:" + clientIpOf(httpRequest));
+        rateLimitService.checkRegisterQuota(clientIpOf(httpRequest));
         if (request == null) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "กรุณากรอกข้อมูลให้ครบถ้วน");
         }

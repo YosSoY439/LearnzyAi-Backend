@@ -16,59 +16,75 @@ public class RateLimitService {
     private static final int MAX_TRACKED_KEYS = 10_000;
     private static final long WINDOW_MS = 60_000L;
 
-    private final ConcurrentHashMap<String, Deque<Long>> requestTimestamps = new ConcurrentHashMap<>();
+    // Separate buckets so unauthenticated login/guest floods never exhaust authenticated chat capacity.
+    private final ConcurrentHashMap<String, Deque<Long>> chatTimestamps = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Deque<Long>> authTimestamps = new ConcurrentHashMap<>();
     private final AtomicInteger opsSinceSweep = new AtomicInteger(0);
 
     @Value("${learnzy.ratelimit.chat-per-minute:12}")
     private int chatRequestsPerMinute = 12;
 
-    @Value("${learnzy.ratelimit.login-per-minute:20}")
-    private int loginRequestsPerMinute = 20;
+    @Value("${learnzy.ratelimit.login-per-minute:150}")
+    private int loginRequestsPerMinute = 150;
+
+    @Value("${learnzy.ratelimit.register-per-minute:25}")
+    private int registerRequestsPerMinute = 25;
 
     public void checkChatQuota(String userKey) {
-        checkQuota(userKey, chatRequestsPerMinute,
+        ConcurrentHashMap<String, Deque<Long>> bucket = (userKey != null && userKey.startsWith("guest:"))
+                ? authTimestamps : chatTimestamps;
+        checkQuota(bucket, userKey, chatRequestsPerMinute,
                 "ส่งข้อความถี่เกินไป (จำกัด " + chatRequestsPerMinute + " ข้อความ/นาที) กรุณารอสักครู่แล้วลองใหม่");
     }
 
     public void checkLoginQuota(String clientKey) {
-        checkQuota("login:" + clientKey, loginRequestsPerMinute,
+        checkQuota(authTimestamps, "login:" + clientKey, loginRequestsPerMinute,
                 "พยายามเข้าสู่ระบบถี่เกินไป กรุณารอสัก 1 นาทีแล้วลองใหม่");
     }
 
-    private void checkQuota(String key, int limitPerMinute, String message) {
+    public void checkRegisterQuota(String clientIp) {
+        checkQuota(authTimestamps, "reg:" + clientIp, registerRequestsPerMinute,
+                "สมัครสมาชิกถี่เกินไป กรุณารอสัก 1 นาทีแล้วลองใหม่");
+    }
+
+    private void checkQuota(ConcurrentHashMap<String, Deque<Long>> store, String key, int limitPerMinute, String message) {
         if (key == null || key.isBlank() || limitPerMinute <= 0) return;
         long now = System.currentTimeMillis();
         long windowStart = now - WINDOW_MS;
-        if (opsSinceSweep.incrementAndGet() >= 256 || requestTimestamps.size() >= MAX_TRACKED_KEYS) {
+        if (opsSinceSweep.incrementAndGet() >= 256 || store.size() >= MAX_TRACKED_KEYS) {
             opsSinceSweep.set(0);
-            sweepExpired(windowStart);
+            sweepExpired(store, windowStart);
         }
-        // shortcut: in-memory map capped at 10,000 keys; move to Redis if running multiple backend replicas.
-        if (requestTimestamps.size() >= MAX_TRACKED_KEYS && !requestTimestamps.containsKey(key)) {
+        // shortcut: in-memory map capped at 10,000 keys per bucket; move to Redis if running multiple backend replicas.
+        if (store.size() >= MAX_TRACKED_KEYS && !store.containsKey(key)) {
             throw new ResponseStatusException(HttpStatus.TOO_MANY_REQUESTS, message);
         }
-        Deque<Long> timestamps = requestTimestamps.computeIfAbsent(key, k -> new ArrayDeque<>());
-        synchronized (timestamps) {
+        final boolean[] exceeded = {false};
+        store.compute(key, (k, existing) -> {
+            Deque<Long> timestamps = existing == null ? new ArrayDeque<>() : existing;
             while (!timestamps.isEmpty() && timestamps.peekFirst() < windowStart) {
                 timestamps.pollFirst();
             }
             if (timestamps.size() >= limitPerMinute) {
-                throw new ResponseStatusException(HttpStatus.TOO_MANY_REQUESTS, message);
+                exceeded[0] = true;
+                return timestamps;
             }
             timestamps.addLast(now);
+            return timestamps;
+        });
+        if (exceeded[0]) {
+            throw new ResponseStatusException(HttpStatus.TOO_MANY_REQUESTS, message);
         }
     }
 
-    private void sweepExpired(long windowStart) {
-        requestTimestamps.forEach((k, deque) -> {
-            synchronized (deque) {
+    private void sweepExpired(ConcurrentHashMap<String, Deque<Long>> store, long windowStart) {
+        for (String k : store.keySet()) {
+            store.computeIfPresent(k, (key, deque) -> {
                 while (!deque.isEmpty() && deque.peekFirst() < windowStart) {
                     deque.pollFirst();
                 }
-                if (deque.isEmpty()) {
-                    requestTimestamps.remove(k, deque);
-                }
-            }
-        });
+                return deque.isEmpty() ? null : deque;
+            });
+        }
     }
 }

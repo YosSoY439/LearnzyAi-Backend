@@ -109,17 +109,12 @@ public class SchoolController {
         boolean isAdmin = "ADMIN".equalsIgnoreCase(caller.getRole());
         if (isAdmin && !blank(request.schoolName())) {
             String nextSchool = clean(request.schoolName());
-            List<Classroom> allRooms = classroomRepository.findAll();
-            for (Classroom existing : allRooms) {
-                existing.setSchoolName(nextSchool);
+            String currentSchool = clean(caller.getSchoolName());
+            if (!nextSchool.equals(currentSchool)) {
+                classroomRepository.updateAllSchoolName(nextSchool);
+                userAccountRepository.updateAllSchoolName(nextSchool);
+                caller.setSchoolName(nextSchool);
             }
-            classroomRepository.saveAll(allRooms);
-            List<UserAccount> allUsers = userAccountRepository.findAll();
-            for (UserAccount account : allUsers) {
-                account.setSchoolName(nextSchool);
-            }
-            userAccountRepository.saveAll(allUsers);
-            caller.setSchoolName(nextSchool);
             room.setSchoolName(nextSchool);
         } else if (blank(room.getSchoolName())) {
             room.setSchoolName(clean(caller.getSchoolName()));
