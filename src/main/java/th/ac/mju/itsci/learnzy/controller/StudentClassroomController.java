@@ -160,7 +160,20 @@ public class StudentClassroomController {
         }
 
         if (classroomStudentRepository.existsByClassroomIdAndStudentId(room.getId(), student.getId())) {
-            throw new ResponseStatusException(HttpStatus.CONFLICT, "คุณอยู่ในห้องเรียนนี้อยู่แล้ว สามารถเลือกเข้าห้องได้ทันที");
+            return Map.ofEntries(
+                    Map.entry("id", room.getId()),
+                    Map.entry("classroomId", room.getId()),
+                    Map.entry("joinCode", room.getJoinCode() == null ? "" : room.getJoinCode()),
+                    Map.entry("subjectName", room.getSubjectName()),
+                    Map.entry("gradeLevel", room.getGradeLevel() == null ? "" : room.getGradeLevel()),
+                    Map.entry("roomName", room.getRoomName() == null ? "" : room.getRoomName()),
+                    Map.entry("teacherName", resolveTeacherDisplay(room)),
+                    Map.entry("schoolName", room.getSchoolName() == null ? "" : room.getSchoolName()),
+                    Map.entry("status", "APPROVED"),
+                    Map.entry("autoApproved", true),
+                    Map.entry("alreadyEnrolled", true),
+                    Map.entry("requestedAt", LocalDateTime.now().toString())
+            );
         }
 
         // ห้องที่ไม่ได้ล็อก (เปิดอิสระ): ใครก็ได้ที่มีบัญชีเข้าเรียนได้ทันทีโดยไม่ต้องรอครูอนุมัติ
