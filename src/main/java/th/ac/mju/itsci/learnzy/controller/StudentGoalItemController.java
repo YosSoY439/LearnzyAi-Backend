@@ -128,9 +128,7 @@ public class StudentGoalItemController {
         } else {
             List<Classroom> rooms = "TEACHER".equalsIgnoreCase(caller.getRole())
                     ? classroomRepository.findByOwnerTeacherIdOrderByIdAsc(caller.getId())
-                    : (caller.getSchoolName() == null || caller.getSchoolName().isBlank()
-                            ? classroomRepository.findAll()
-                            : classroomRepository.findBySchoolNameIgnoreCaseOrderByIdAsc(caller.getSchoolName().trim()));
+                    : classroomRepository.findAll();
             List<Long> roomIds = rooms.stream().map(Classroom::getId).toList();
             items = roomIds.isEmpty() ? List.of() : goalItemRepository.findByClassroomIdInOrderByXpDesc(roomIds);
         }

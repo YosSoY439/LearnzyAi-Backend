@@ -110,11 +110,11 @@ class LearnZySecurityAndCoreUnitTests {
 
         assertDoesNotThrow(() -> authService.verifyClassroomAccess(ownerTeacher, room));
         assertDoesNotThrow(() -> authService.verifyClassroomAccess(sameSchoolAdmin, room));
+        // Single-school mode: any ADMIN can manage all classrooms
+        assertDoesNotThrow(() -> authService.verifyClassroomAccess(otherSchoolAdmin, room));
 
         assertEquals(HttpStatus.FORBIDDEN,
                 assertThrows(ResponseStatusException.class, () -> authService.verifyClassroomAccess(otherTeacher, room)).getStatusCode());
-        assertEquals(HttpStatus.FORBIDDEN,
-                assertThrows(ResponseStatusException.class, () -> authService.verifyClassroomAccess(otherSchoolAdmin, room)).getStatusCode());
         assertEquals(HttpStatus.FORBIDDEN,
                 assertThrows(ResponseStatusException.class, () -> authService.verifyClassroomAccess(student, room)).getStatusCode());
 
@@ -362,11 +362,10 @@ class LearnZySecurityAndCoreUnitTests {
         when(authService.requireUser("Bearer admin", "TEACHER", "ADMIN")).thenReturn(admin);
         when(authService.validateAvatarData(any())).thenReturn("");
         when(classroomRepo.findById(10L)).thenReturn(Optional.of(room));
-        when(classroomRepo.findBySchoolNameIgnoreCaseOrderByIdAsc("โรงเรียนเดิม")).thenReturn(List.of(room));
+        when(classroomRepo.findAll()).thenReturn(List.of(room));
         when(classroomRepo.save(any(Classroom.class))).thenAnswer(inv -> inv.getArgument(0));
         when(userRepo.findById(2L)).thenReturn(Optional.of(teacher));
-        when(userRepo.findByRoleAndSchoolNameIgnoreCaseOrderByDisplayNameAsc("ADMIN", "โรงเรียนใหม่")).thenReturn(List.of());
-        when(userRepo.findBySchoolNameIgnoreCase("โรงเรียนเดิม")).thenReturn(List.of(admin, teacher));
+        when(userRepo.findAll()).thenReturn(List.of(admin, teacher));
 
         SchoolController controller = new SchoolController(
                 classroomRepo,

@@ -143,8 +143,8 @@ class GeminiServiceRetryTest {
         service.askChatbotRouted(longSystemPrompt, contents, "อธิบายแรงลัพธ์และกฎข้อ 1 หน่อย");
         service.askChatbotRouted(longSystemPrompt, contents, "อธิบายแรงลัพธ์และกฎข้อ 1 หน่อย");
 
-        // รอบแรกพังแล้วเข้า negative cache cooldown รอบสองต้องไม่ยิง cachedContents ซ้ำ
-        assertEquals(1, cacheCalls.get());
+        // Explicit cachedContents ถูกปิดเพื่อเลี่ยง per-student cache thrashing และพึ่ง Gemini implicit caching แทน
+        assertEquals(0, cacheCalls.get());
     }
 
     @Test

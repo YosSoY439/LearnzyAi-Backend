@@ -70,15 +70,20 @@ public class TeacherAnalyticsController {
         Classroom classroom;
         List<StudentActivity> activities;
         List<StudentGoalItem> goalItems;
+        Map<Long, Classroom> roomMap = new HashMap<>();
         if (classroomId != null) {
             classroom = classroomRepository.findById(classroomId)
                     .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "ไม่พบห้องเรียน"));
             authService.verifyClassroomAccess(caller, classroom);
+            roomMap.put(classroom.getId(), classroom);
             activities = activityRepository.findByClassroomIdOrderByUpdatedAtDesc(classroom.getId());
             goalItems = goalItemRepository.findByClassroomIdOrderByXpDesc(classroom.getId());
         } else {
             List<Classroom> accessibleRooms = listAccessibleRooms(caller);
             classroom = accessibleRooms.isEmpty() ? null : accessibleRooms.getFirst();
+            for (Classroom r : accessibleRooms) {
+                roomMap.put(r.getId(), r);
+            }
             List<Long> roomIds = accessibleRooms.stream().map(Classroom::getId).toList();
             activities = roomIds.isEmpty() ? List.of() : activityRepository.findByClassroomIdInOrderByUpdatedAtDesc(roomIds);
             goalItems = roomIds.isEmpty() ? List.of() : goalItemRepository.findByClassroomIdInOrderByXpDesc(roomIds);
@@ -98,9 +103,10 @@ public class TeacherAnalyticsController {
 
         Map<String, List<Integer>> topicScores = new HashMap<>();
         for (StudentActivity activity : activities) {
+            Classroom activityRoom = activity.getClassroomId() != null ? roomMap.get(activity.getClassroomId()) : classroom;
             Map<String, Integer> map = parseProgress(activity.getProgressByTopicJson());
             for (Map.Entry<String, Integer> entry : map.entrySet()) {
-                if (classroom != null && !ChatbotController.isTopicAllowedForClassroom(entry.getKey(), classroom)) {
+                if (activityRoom != null && !ChatbotController.isTopicAllowedForClassroom(entry.getKey(), activityRoom)) {
                     continue;
                 }
                 topicScores.computeIfAbsent(entry.getKey(), k -> new ArrayList<>()).add(entry.getValue());
@@ -230,8 +236,11 @@ public class TeacherAnalyticsController {
                     activity.getStudentId(), roomId));
         }
         if (messages.isEmpty()) {
-            messages = new ArrayList<>(chatMessageRepository.findTop60ByStudentNameAndClassroomIdOrderByCreatedAtDesc(
-                    activity.getStudentName(), roomId));
+            // Only fall back to name lookup for legacy rows without studentId (prevents leaking another same-name student's chat).
+            messages = chatMessageRepository.findTop60ByStudentNameAndClassroomIdOrderByCreatedAtDesc(
+                    activity.getStudentName(), roomId).stream()
+                    .filter(m -> m.getStudentId() == null)
+                    .collect(Collectors.toCollection(ArrayList::new));
         }
         Collections.reverse(messages);
         List<Map<String, Object>> view = messages.stream().map(m -> Map.<String, Object>of(
@@ -339,10 +348,7 @@ public class TeacherAnalyticsController {
         if ("TEACHER".equalsIgnoreCase(caller.getRole())) {
             return classroomRepository.findByOwnerTeacherIdOrderByIdAsc(caller.getId());
         }
-        String school = caller.getSchoolName() == null ? "" : caller.getSchoolName().trim();
-        return school.isBlank()
-                ? classroomRepository.findAll()
-                : classroomRepository.findBySchoolNameIgnoreCaseOrderByIdAsc(school);
+        return classroomRepository.findAll();
     }
 
     private String csvCell(String value) {
@@ -424,7 +430,7 @@ public class TeacherAnalyticsController {
                     ขอคำใบ้: %d ครั้ง | แก้โจทย์ได้เอง: %d ครั้ง | เวลาเรียน: %d นาที
                     คะแนนความเสี่ยงลัดขั้นตอน: %d/100 (%s) | ปัจจัยที่พบ: %s
                     """.formatted(
-                    subject, activity.getStudentName(), activity.getGradeLevel(), progress,
+                    subject, "STU-" + activity.getId(), activity.getGradeLevel(), progress,
                     activity.getAnswerCount(), activity.getEditCount(), activity.getDeleteCount(), activity.getPasteCount(),
                     activity.getHintRequestCount(), activity.getSelfSolvedCount(), activity.getActiveSeconds() / 60,
                     activity.getRiskScore(), activity.getRiskLevel(),
@@ -501,7 +507,7 @@ public class TeacherAnalyticsController {
                     ตัวอย่างเนื้อหาจากเอกสารครู: %s
                     """.formatted(
                     subject, activity.getGradeLevel(), lessonScope, curriculum,
-                    activity.getStudentName(), focusTopics.isEmpty() ? lessonScope : String.join(", ", focusTopics),
+                    "STU-" + activity.getId(), focusTopics.isEmpty() ? lessonScope : String.join(", ", focusTopics),
                     activity.getPasteCount(), activity.getHintRequestCount(), activity.getRiskScore(), activity.getRiskLevel(),
                     materialSnippet.isBlank() ? "ไม่มีเอกสารแนบเพิ่มเติม" : materialSnippet);
             try {

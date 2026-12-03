@@ -186,15 +186,13 @@ public class MaterialIngestionService {
         faqCacheRepository.deleteByClassroomId(classroomId);
     }
 
-    // ต่ออายุไฟล์ PDF บน Gemini File API อัตโนมัติหากอัปโหลดเกิน 46 ชั่วโมง พร้อม single-flight lock กัน thundering herd
+    // ต่ออายุไฟล์ PDF บน Gemini File API อัตโนมัติหากอัปโหลดเกิน 46 ชั่วโมง พร้อม single-flight lock + re-check DB กันอัปโหลดซ้ำ
     public void refreshExpiredGeminiFileUris(Long classroomId, List<CourseMaterial> materials) {
         if (classroomId == null || materials == null || materials.isEmpty() || !geminiService.isApiKeyConfigured()) {
             return;
         }
         LocalDateTime cutoff = LocalDateTime.now().minusHours(46);
         Map<String, String> refreshedByFileName = new HashMap<>();
-        LocalDateTime refreshedAt = LocalDateTime.now();
-        List<CourseMaterial> dirty = new ArrayList<>();
 
         for (CourseMaterial material : materials) {
             boolean expired = material.getGeminiFileUri() == null
@@ -208,33 +206,51 @@ public class MaterialIngestionService {
 
             String newUri = refreshedByFileName.get(fileName);
             if (newUri == null) {
+                if (refreshLocks.size() > 500) refreshLocks.clear();
                 String lockKey = classroomId + ":" + fileName;
                 Object lock = refreshLocks.computeIfAbsent(lockKey, k -> new Object());
                 synchronized (lock) {
-                    Optional<CourseDocument> docOpt = material.getDocumentId() != null
-                            ? documentRepository.findById(material.getDocumentId())
-                            : documentRepository.findFirstByClassroomIdAndFileNameOrderByUploadedAtDesc(classroomId, fileName);
-                    if (docOpt.isEmpty() || docOpt.get().getFileData() == null || docOpt.get().getFileData().length == 0) {
-                        continue;
-                    }
-                    try {
-                        newUri = geminiService.uploadPdfToGemini(docOpt.get().getFileData(),
-                                "LearnZy supporting material.pdf");
+                    // Re-check DB inside lock so concurrent threads skip uploading if the first thread already refreshed it.
+                    List<CourseMaterial> latestSameFile = materialRepository.findByClassroomId(classroomId).stream()
+                            .filter(m -> fileName.equals(m.getFileName()))
+                            .toList();
+                    CourseMaterial alreadyFresh = latestSameFile.stream()
+                            .filter(m -> m.getGeminiFileUri() != null && !m.getGeminiFileUri().isBlank()
+                                    && m.getFileUploadedAt() != null && m.getFileUploadedAt().isAfter(cutoff))
+                            .findFirst()
+                            .orElse(null);
+                    if (alreadyFresh != null) {
+                        newUri = alreadyFresh.getGeminiFileUri();
                         refreshedByFileName.put(fileName, newUri);
-                    } catch (Exception ex) {
-                        System.err.println("Failed refreshing Gemini File URI for classroom " + classroomId
-                                + " (" + fileName + "): " + ex.getMessage());
-                        continue;
+                    } else {
+                        Optional<CourseDocument> docOpt = material.getDocumentId() != null
+                                ? documentRepository.findById(material.getDocumentId())
+                                : documentRepository.findFirstByClassroomIdAndFileNameOrderByUploadedAtDesc(classroomId, fileName);
+                        if (docOpt.isEmpty() || docOpt.get().getFileData() == null || docOpt.get().getFileData().length == 0) {
+                            continue;
+                        }
+                        try {
+                            newUri = geminiService.uploadPdfToGemini(docOpt.get().getFileData(),
+                                    "LearnZy supporting material.pdf");
+                            LocalDateTime refreshedAt = LocalDateTime.now();
+                            for (CourseMaterial chunk : latestSameFile) {
+                                chunk.setGeminiFileUri(newUri);
+                                chunk.setFileUploadedAt(refreshedAt);
+                            }
+                            if (!latestSameFile.isEmpty()) {
+                                materialRepository.saveAll(latestSameFile);
+                            }
+                            refreshedByFileName.put(fileName, newUri);
+                        } catch (Exception ex) {
+                            System.err.println("Failed refreshing Gemini File URI for classroom " + classroomId
+                                    + " (" + fileName + "): " + ex.getMessage());
+                            continue;
+                        }
                     }
                 }
             }
             material.setGeminiFileUri(newUri);
-            material.setFileUploadedAt(refreshedAt);
-            dirty.add(material);
-        }
-
-        if (!dirty.isEmpty()) {
-            materialRepository.saveAll(dirty);
+            material.setFileUploadedAt(LocalDateTime.now());
         }
     }
 

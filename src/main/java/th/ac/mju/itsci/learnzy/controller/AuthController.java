@@ -136,8 +136,7 @@ public class AuthController {
     public AuthService.AuthResult studentEnter(@RequestBody(required = false) StudentEnterRequest request,
                                                HttpServletRequest httpRequest) {
         String ip = clientIpOf(httpRequest);
-        String studentKey = request != null && request.studentId() != null ? ":" + request.studentId() : "";
-        rateLimitService.checkLoginQuota("stu:" + ip + studentKey);
+        rateLimitService.checkLoginQuota("stu:" + ip);
         if (request == null) {
             return authService.enterAsStudent(null, null, true);
         }

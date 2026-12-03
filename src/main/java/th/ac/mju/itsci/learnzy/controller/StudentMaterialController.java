@@ -82,7 +82,6 @@ public class StudentMaterialController {
     }
 
     @GetMapping("/{documentId}/view")
-    @Transactional(readOnly = true)
     public ResponseEntity<byte[]> view(
             @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authHeader,
             @PathVariable("documentId") Long documentId) {
@@ -92,6 +91,7 @@ public class StudentMaterialController {
         verifyRoomMembership(user, document.getClassroom());
         return ResponseEntity.ok()
                 .contentType(MediaType.APPLICATION_PDF)
+                .header(HttpHeaders.CACHE_CONTROL, "private, max-age=3600")
                 .header(HttpHeaders.CONTENT_DISPOSITION, ContentDisposition.inline()
                         .filename(document.getFileName(), StandardCharsets.UTF_8).build().toString())
                 .header("X-Content-Type-Options", "nosniff")

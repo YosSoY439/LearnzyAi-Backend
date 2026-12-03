@@ -429,12 +429,9 @@ public class TeacherStudentController {
         });
     }
 
+    // ระบบโรงเรียนเดียว: คืนรายชื่อนักเรียนทั้งหมดในระบบ (รวมเด็กที่สมัครเองด้วย PIN)
     private List<UserAccount> listStudentsForSchool(String schoolName) {
-        String clean = schoolName == null ? "" : schoolName.trim();
-        if (clean.isBlank()) {
-            return userAccountRepository.findByRoleOrderByDisplayNameAsc("STUDENT");
-        }
-        return userAccountRepository.findByRoleAndSchoolNameIgnoreCaseOrderByDisplayNameAsc("STUDENT", clean);
+        return userAccountRepository.findByRoleOrderByDisplayNameAsc("STUDENT");
     }
 
     private Map<Long, List<Long>> buildEnrollmentsMap(List<UserAccount> students) {

@@ -167,6 +167,10 @@ public class AuthService {
         if (cleanCode.length() > 40) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "รหัสนักเรียนยาวเกินกำหนด");
         }
+        // shortcut: app-level uniqueness on studentCode (no DB unique constraint so legacy rows with blank/duplicate codes never break migration)
+        if (!cleanCode.isBlank() && !userRepository.findByRoleAndStudentCodeIgnoreCase("STUDENT", cleanCode).isEmpty()) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "PIN " + cleanCode + " ถูกใช้งานแล้ว กรุณาใช้ PIN อื่น");
+        }
         String candidateUsername = cleanCode.toLowerCase().replaceAll("[^a-z0-9._-]", "");
         if (candidateUsername.length() < 3 || userRepository.existsByUsername(candidateUsername)) {
             candidateUsername = "stu_" + Long.toString(System.currentTimeMillis(), 36)
@@ -275,25 +279,20 @@ public class AuthService {
         user.setTokenVersion(user.getTokenVersion() + 1);
     }
 
+    // ระบบโรงเรียนเดียว (Single-School Mode): บุคลากรและนักเรียนทุกคนอยู่ในโรงเรียนเดียวกัน
     public boolean isSameSchool(UserAccount caller, String targetSchool) {
-        if (caller == null) return false;
-        String userSchool = caller.getSchoolName() == null ? "" : caller.getSchoolName().trim();
-        String otherSchool = targetSchool == null ? "" : targetSchool.trim();
-        if (userSchool.isBlank() || otherSchool.isBlank()) {
-            return userSchool.isBlank() && otherSchool.isBlank();
-        }
-        return userSchool.equalsIgnoreCase(otherSchool);
+        return caller != null;
     }
 
     public void verifySameSchool(UserAccount caller, String targetSchool) {
-        if (!isSameSchool(caller, targetSchool)) {
-            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "คุณไม่มีสิทธิ์เข้าถึงข้อมูลของโรงเรียนอื่น");
+        if (caller == null) {
+            throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "กรุณาเข้าสู่ระบบก่อนใช้งาน");
         }
     }
 
     // ตรวจสอบขอบเขตสิทธิ์การเข้าถึงห้องเรียน:
-    // - ADMIN: เข้าถึงได้ทุกห้องในโรงเรียนเดียวกัน
-    // - TEACHER: เข้าถึงได้เฉพาะห้องที่ตนเป็นเจ้าของ (ownerTeacherId == user.id) ในโรงเรียนเดียวกัน
+    // - ADMIN: เข้าถึงได้ทุกห้องเรียนในระบบ
+    // - TEACHER: เข้าถึงได้เฉพาะห้องที่ตนเป็นเจ้าของ (ownerTeacherId == user.id)
     // - STUDENT: ไม่มีสิทธิ์เข้าถึง API ฝั่งจัดการห้องเรียน
     public void verifyClassroomAccess(UserAccount user, Classroom classroom) {
         if (user == null || classroom == null) {
@@ -303,7 +302,6 @@ public class AuthService {
         if ("STUDENT".equals(role)) {
             throw new ResponseStatusException(HttpStatus.FORBIDDEN, "บัญชีนักเรียนไม่มีสิทธิ์จัดการห้องเรียน");
         }
-        verifySameSchool(user, classroom.getSchoolName());
         if ("TEACHER".equals(role)
                 && (classroom.getOwnerTeacherId() == null || !classroom.getOwnerTeacherId().equals(user.getId()))) {
             throw new ResponseStatusException(HttpStatus.FORBIDDEN, "คุณไม่มีสิทธิ์จัดการห้องเรียนของครูท่านอื่น");

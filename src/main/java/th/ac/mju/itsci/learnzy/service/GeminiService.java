@@ -206,7 +206,7 @@ public class GeminiService {
             }
             List<Double> immutableVector = List.copyOf(vector);
             if (!immutableVector.isEmpty()) {
-                if (embeddingCache.size() >= 500)
+                if (embeddingCache.size() >= 100)
                     embeddingCache.clear();
                 embeddingCache.put(cacheKey, new CachedEmbedding(immutableVector, System.currentTimeMillis()));
             }
@@ -596,7 +596,13 @@ public class GeminiService {
         return apiUrl;
     }
 
+    // shortcut: disabled explicit cachedContents because systemPrompt includes per-student progress/context (~0% hit rate, adds up to 5s/turn)
     private String tryResolveContextCache(String targetUrl, String systemPrompt) {
+        return null;
+    }
+
+    @SuppressWarnings("unused")
+    private String tryResolveContextCacheLegacy(String targetUrl, String systemPrompt) {
         if (systemPrompt == null || systemPrompt.length() < CONTEXT_CACHE_MIN_CHARS) {
             return null;
         }

@@ -131,10 +131,10 @@ class LearnZyFeatureTests {
                                                 "ครูทดสอบ-" + suffix, "โรงเรียนสาธิต LearnZy"));
                 SchoolUserController.StudentView student = schoolUserController.createStudent(
                                 adminBearer,
-                                new SchoolUserController.CreateSchoolStudentRequest("น้องทดสอบ-" + suffix, "1234",
+                                new SchoolUserController.CreateSchoolStudentRequest("น้องทดสอบ-" + suffix, "12345",
                                                 "ม.5", "โรงเรียนสาธิต LearnZy"));
                 try {
-                        AuthService.AuthResult studentLogin = authService.enterAsStudent(student.id(), "1234", true);
+                        AuthService.AuthResult studentLogin = authService.enterAsStudent(student.id(), "12345", true);
                         assertNotNull(studentLogin.token());
                         assertEquals("STUDENT", studentLogin.user().role());
 
@@ -499,12 +499,12 @@ class LearnZyFeatureTests {
                 // 2. Create, update & verify brand new student has 0 progress on classroom 1
                 SchoolUserController.StudentView createdStudent = schoolUserController.createStudent(
                                 adminBearer,
-                                new SchoolUserController.CreateSchoolStudentRequest("น้องใหม่-" + suffix, "9901", "ม.4",
+                                new SchoolUserController.CreateSchoolStudentRequest("น้องใหม่-" + suffix, "99001", "ม.4",
                                                 "โรงเรียนสาธิต LearnZy"));
                 assertTrue(createdStudent.passwordless());
-                assertEquals("9901", createdStudent.studentCode());
+                assertEquals("99001", createdStudent.studentCode());
 
-                AuthService.AuthResult newStudentSession = authService.enterAsStudent(createdStudent.id(), "9901",
+                AuthService.AuthResult newStudentSession = authService.enterAsStudent(createdStudent.id(), "99001",
                                 true);
                 Map<String, Object> history = chatbotController.getChatHistory("Bearer " + newStudentSession.token(),
                                 null);
@@ -1145,8 +1145,8 @@ class LearnZyFeatureTests {
                 SchoolUserController.StudentView student = schoolUserController.createStudent(
                                 adminBearer,
                                 new SchoolUserController.CreateSchoolStudentRequest(
-                                                secretRealStudentName, "9988", "ม.5", "โรงเรียนสาธิต Learnzy"));
-                AuthService.AuthResult studentAuth = authService.enterAsStudent(student.id(), "9988", true);
+                                                secretRealStudentName, "99881", "ม.5", "โรงเรียนสาธิต Learnzy"));
+                AuthService.AuthResult studentAuth = authService.enterAsStudent(student.id(), "99881", true);
                 String studentBearer = "Bearer " + studentAuth.token();
                 authController.updateMe(studentBearer,
                                 new AuthController.ProfileUpdateRequest(null, secretRealStudentName, "ม.5",
@@ -1298,11 +1298,11 @@ class LearnZyFeatureTests {
 
                 SchoolUserController.StudentView s1 = schoolUserController.createStudent(
                                 adminBearer,
-                                new SchoolUserController.CreateSchoolStudentRequest("นักเรียนA-" + suffix, "901" + suffix.substring(suffix.length() - 3), "ม.5",
+                                new SchoolUserController.CreateSchoolStudentRequest("นักเรียนA-" + suffix, "91" + suffix.substring(suffix.length() - 3), "ม.5",
                                                 "โรงเรียนสาธิต LearnZy"));
                 SchoolUserController.StudentView s2 = schoolUserController.createStudent(
                                 adminBearer,
-                                new SchoolUserController.CreateSchoolStudentRequest("นักเรียนB-" + suffix, "902" + suffix.substring(suffix.length() - 3), "ม.5",
+                                new SchoolUserController.CreateSchoolStudentRequest("นักเรียนB-" + suffix, "92" + suffix.substring(suffix.length() - 3), "ม.5",
                                                 "โรงเรียนสาธิต LearnZy"));
                 try {
                         String s1Bearer = "Bearer " + authService.enterAsStudent(s1.id()).token();

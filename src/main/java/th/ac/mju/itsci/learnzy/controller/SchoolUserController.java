@@ -46,19 +46,13 @@ public class SchoolUserController {
     public Map<String, Object> listSchoolUsers(
             @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authHeader) {
         UserAccount caller = authService.requireUser(authHeader, "ADMIN");
-        String callerSchool = caller.getSchoolName() == null ? "" : caller.getSchoolName().trim();
-
-        List<Classroom> schoolRooms = callerSchool.isBlank()
-                ? classroomRepository.findAll()
-                : classroomRepository.findBySchoolNameIgnoreCaseOrderByIdAsc(callerSchool);
+        List<Classroom> schoolRooms = classroomRepository.findAll();
 
         Map<Long, Long> roomCountByOwner = schoolRooms.stream()
                 .filter(r -> r.getOwnerTeacherId() != null)
                 .collect(Collectors.groupingBy(Classroom::getOwnerTeacherId, Collectors.counting()));
 
-        List<UserAccount> teacherAccounts = callerSchool.isBlank()
-                ? userAccountRepository.findByRoleOrderByDisplayNameAsc("TEACHER")
-                : userAccountRepository.findByRoleAndSchoolNameIgnoreCaseOrderByDisplayNameAsc("TEACHER", callerSchool);
+        List<UserAccount> teacherAccounts = userAccountRepository.findByRoleOrderByDisplayNameAsc("TEACHER");
 
         List<TeacherView> teachers = teacherAccounts.stream()
                 .map(t -> new TeacherView(
@@ -70,9 +64,7 @@ public class SchoolUserController {
                 ))
                 .toList();
 
-        List<UserAccount> studentAccounts = callerSchool.isBlank()
-                ? userAccountRepository.findByRoleOrderByDisplayNameAsc("STUDENT")
-                : userAccountRepository.findByRoleAndSchoolNameIgnoreCaseOrderByDisplayNameAsc("STUDENT", callerSchool);
+        List<UserAccount> studentAccounts = userAccountRepository.findByRoleOrderByDisplayNameAsc("STUDENT");
 
         List<Long> studentIds = studentAccounts.stream().map(UserAccount::getId).toList();
         Map<Long, Long> enrolledCountByStudent = studentIds.isEmpty()
@@ -203,8 +195,12 @@ public class SchoolUserController {
         if (grade.length() > 40) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "ระดับชั้นยาวเกินกำหนด");
         }
+        String cleanCode = request.studentCode() == null ? "" : request.studentCode().trim();
+        if (!cleanCode.isBlank() && !cleanCode.matches("^\\d{5}$")) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "กรุณาระบุ PIN เป็นตัวเลข 5 หลัก หรือเว้นว่าง");
+        }
         UserAccount created = authService.createPasswordlessStudent(
-                request.displayName(), request.studentCode(), grade, "", schoolName);
+                request.displayName(), cleanCode, grade, "", schoolName);
         return new StudentView(
                 created.getId(),
                 created.getUsername(),
@@ -241,8 +237,16 @@ public class SchoolUserController {
         }
         if (request.studentCode() != null) {
             String cleanCode = request.studentCode().trim();
-            if (cleanCode.length() > 40) {
-                throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "รหัสนักเรียนยาวเกินกำหนด");
+            if (!cleanCode.isBlank() && !cleanCode.matches("^\\d{5}$")) {
+                throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "กรุณาระบุ PIN เป็นตัวเลข 5 หลัก หรือเว้นว่าง");
+            }
+            if (!cleanCode.isBlank()) {
+                boolean duplicate = userAccountRepository.findByRoleAndStudentCodeIgnoreCase("STUDENT", cleanCode)
+                        .stream()
+                        .anyMatch(other -> !other.getId().equals(student.getId()));
+                if (duplicate) {
+                    throw new ResponseStatusException(HttpStatus.CONFLICT, "PIN " + cleanCode + " ถูกใช้งานแล้ว กรุณาใช้ PIN อื่น");
+                }
             }
             student.setStudentCode(cleanCode);
         }

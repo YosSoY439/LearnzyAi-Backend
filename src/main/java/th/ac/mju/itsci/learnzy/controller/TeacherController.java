@@ -44,9 +44,6 @@ public class TeacherController {
         String callerSchool = caller != null && caller.getSchoolName() != null
                 ? caller.getSchoolName().trim() : "";
         return userAccountRepository.findByRoleOrderByDisplayNameAsc("TEACHER").stream()
-                .filter(t -> callerSchool.isBlank()
-                        || t.getSchoolName() == null || t.getSchoolName().isBlank()
-                        || t.getSchoolName().trim().equalsIgnoreCase(callerSchool))
                 .map(t -> Map.<String, Object>of(
                         "id", t.getId(),
                         "username", t.getUsername(),
@@ -111,18 +108,11 @@ public class TeacherController {
     }
 
     private UserAccount resolveAssignedTeacher(UserAccount caller, Long requestedTeacherId, String requestedTeacherName) {
-        String callerSchool = caller != null && caller.getSchoolName() != null
-                ? caller.getSchoolName().trim() : "";
-
         if (requestedTeacherId != null) {
             UserAccount found = userAccountRepository.findById(requestedTeacherId)
                     .orElseThrow(() -> new ResponseStatusException(HttpStatus.BAD_REQUEST, "ไม่พบครูที่เลือกในระบบโรงเรียน"));
             if (!"TEACHER".equalsIgnoreCase(found.getRole())) {
                 throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "บัญชีที่เลือกไม่ใช่ครูผู้สอน");
-            }
-            if (!callerSchool.isBlank() && found.getSchoolName() != null && !found.getSchoolName().isBlank()
-                    && !found.getSchoolName().trim().equalsIgnoreCase(callerSchool)) {
-                throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "เลือกได้เฉพาะครูที่มีอยู่ในโรงเรียนเดียวกันเท่านั้น");
             }
             return found;
         }
@@ -130,9 +120,6 @@ public class TeacherController {
         if (requestedTeacherName != null && !requestedTeacherName.isBlank()) {
             String trimmed = requestedTeacherName.trim();
             UserAccount matchedByName = userAccountRepository.findByRoleOrderByDisplayNameAsc("TEACHER").stream()
-                    .filter(t -> callerSchool.isBlank()
-                            || t.getSchoolName() == null || t.getSchoolName().isBlank()
-                            || t.getSchoolName().trim().equalsIgnoreCase(callerSchool))
                     .filter(t -> trimmed.equalsIgnoreCase(t.getDisplayName().trim())
                             || trimmed.equalsIgnoreCase(t.getUsername().trim()))
                     .findFirst()
@@ -256,10 +243,9 @@ public class TeacherController {
         if ("TEACHER".equalsIgnoreCase(user.getRole())) {
             rooms = classroomRepository.findByOwnerTeacherIdOrderByIdAsc(user.getId());
         } else {
-            String school = user.getSchoolName() == null ? "" : user.getSchoolName().trim();
-            rooms = school.isBlank()
-                    ? classroomRepository.findAll().stream().sorted(java.util.Comparator.comparing(Classroom::getId)).toList()
-                    : classroomRepository.findBySchoolNameIgnoreCaseOrderByIdAsc(school);
+            rooms = classroomRepository.findAll().stream()
+                    .sorted(java.util.Comparator.comparing(Classroom::getId))
+                    .toList();
         }
         boolean updated = false;
         for (Classroom room : rooms) {

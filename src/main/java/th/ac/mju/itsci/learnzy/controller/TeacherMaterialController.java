@@ -42,7 +42,6 @@ public class TeacherMaterialController {
     private final ClassroomRepository classroomRepository;
     private final CourseMaterialRepository materialRepository;
     private final CourseDocumentRepository documentRepository;
-    private final StudentMaterialRequestRepository materialRequestRepository;
     private final MaterialIngestionService materialIngestionService;
     private final FaqCacheEntryRepository faqCacheRepository;
     private final AuthService authService;
@@ -50,14 +49,12 @@ public class TeacherMaterialController {
     public TeacherMaterialController(ClassroomRepository classroomRepository,
                                      CourseMaterialRepository materialRepository,
                                      CourseDocumentRepository documentRepository,
-                                     StudentMaterialRequestRepository materialRequestRepository,
                                      MaterialIngestionService materialIngestionService,
                                      FaqCacheEntryRepository faqCacheRepository,
                                      AuthService authService) {
         this.classroomRepository = classroomRepository;
         this.materialRepository = materialRepository;
         this.documentRepository = documentRepository;
-        this.materialRequestRepository = materialRequestRepository;
         this.materialIngestionService = materialIngestionService;
         this.faqCacheRepository = faqCacheRepository;
         this.authService = authService;

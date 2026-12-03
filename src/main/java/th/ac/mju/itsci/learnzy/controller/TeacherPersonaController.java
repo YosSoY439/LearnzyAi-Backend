@@ -198,10 +198,7 @@ public class TeacherPersonaController {
         if ("TEACHER".equalsIgnoreCase(caller.getRole())) {
             return classroomRepository.findByOwnerTeacherIdOrderByIdAsc(caller.getId()).stream().findFirst().orElse(null);
         }
-        String school = caller.getSchoolName() == null ? "" : caller.getSchoolName().trim();
-        return school.isBlank()
-                ? classroomRepository.findFirstByOrderByIdAsc().orElse(null)
-                : classroomRepository.findBySchoolNameIgnoreCaseOrderByIdAsc(school).stream().findFirst().orElse(null);
+        return classroomRepository.findFirstByOrderByIdAsc().orElse(null);
     }
 
     public record PersonaRequest(String name, String instructions, String avatarData) {}

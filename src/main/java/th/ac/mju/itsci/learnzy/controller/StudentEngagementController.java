@@ -257,8 +257,6 @@ public class StudentEngagementController {
                 activity.setGradeLevel(trim(student.getGradeLevel()));
                 activity.setClassroomId(classroomId);
                 activity.setRiskLevel("LOW");
-                activity.setUpdatedAt(LocalDateTime.now());
-                activity = activityRepository.save(activity);
             }
             result.add(activityView(activity, student, classroom));
         }
@@ -308,7 +306,8 @@ public class StudentEngagementController {
         TeacherMessage message = new TeacherMessage();
         message.setStudentId(user.getId());
         message.setStudentName(user.getDisplayName().trim());
-        message.setGradeLevel(trim(user.getGradeLevel().isBlank() ? request.gradeLevel() : user.getGradeLevel()));
+        String accountGrade = trim(user.getGradeLevel());
+        message.setGradeLevel(accountGrade.isBlank() ? trim(request.gradeLevel()) : accountGrade);
         message.setClassroomId(request.classroomId());
         message.setSender("STUDENT");
         message.setMessageText(request.message().trim());
@@ -374,6 +373,7 @@ public class StudentEngagementController {
             ".pptx", "application/vnd.openxmlformats-officedocument.presentationml.presentation",
             ".xls", "application/vnd.ms-excel",
             ".xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            ".csv", "text/csv",
             ".txt", "text/plain"
     );
 
@@ -425,49 +425,37 @@ public class StudentEngagementController {
         Long classroomId = request.classroomId();
         verifyRoomMembershipOrAccess(caller, classroomId);
 
-        String counterpartSender = isStudent ? "TEACHER" : "STUDENT";
-        List<TeacherMessage> rawCounterpart;
+        boolean markUnread = Boolean.TRUE.equals(request.markUnread());
+        LocalDateTime now = LocalDateTime.now();
+        int updated = 0;
         if (isStudent) {
-            rawCounterpart = teacherMessageRepository.findByStudentIdAndClassroomIdAndSenderOrderByCreatedAtAsc(
-                    caller.getId(), classroomId, counterpartSender);
-            if (rawCounterpart.isEmpty()) {
-                rawCounterpart = teacherMessageRepository.findByStudentNameAndClassroomIdAndSenderOrderByCreatedAtAsc(
-                        trim(caller.getDisplayName()), classroomId, counterpartSender).stream()
-                        .filter(m -> m.getStudentId() == null || caller.getId().equals(m.getStudentId()))
-                        .toList();
+            String studentName = trim(caller.getDisplayName());
+            if (markUnread) {
+                List<Long> latestIds = teacherMessageRepository.findLatestTeacherMessageIdsForStudent(
+                        classroomId, caller.getId(), studentName, PageRequest.of(0, 1));
+                if (!latestIds.isEmpty()) {
+                    updated = teacherMessageRepository.markMessageUnreadById(latestIds.get(0));
+                }
+            } else {
+                updated = teacherMessageRepository.markTeacherMessagesReadForStudent(
+                        classroomId, caller.getId(), studentName, now);
             }
         } else {
             requireStudentName(request.studentName());
-            rawCounterpart = teacherMessageRepository.findByStudentNameAndClassroomIdAndSenderOrderByCreatedAtAsc(
-                    request.studentName().trim(), classroomId, counterpartSender);
-        }
-        List<TeacherMessage> counterpartMessages = rawCounterpart.stream()
-                .filter(m -> isStudent ? !m.isDeletedByStudent() : !m.isDeletedByTeacher())
-                .filter(m -> !m.isUnsent())
-                .toList();
-
-        boolean markUnread = Boolean.TRUE.equals(request.markUnread());
-        LocalDateTime now = LocalDateTime.now();
-        List<TeacherMessage> toSave = new ArrayList<>();
-        if (markUnread) {
-            if (!counterpartMessages.isEmpty()) {
-                TeacherMessage latest = counterpartMessages.get(counterpartMessages.size() - 1);
-                latest.setReadAt(null);
-                toSave.add(latest);
-            }
-        } else {
-            for (TeacherMessage msg : counterpartMessages) {
-                if (msg.getReadAt() == null) {
-                    msg.setReadAt(now);
-                    toSave.add(msg);
+            String studentName = request.studentName().trim();
+            if (markUnread) {
+                List<Long> latestIds = teacherMessageRepository.findLatestStudentMessageIds(
+                        classroomId, studentName, PageRequest.of(0, 1));
+                if (!latestIds.isEmpty()) {
+                    updated = teacherMessageRepository.markMessageUnreadById(latestIds.get(0));
                 }
+            } else {
+                updated = teacherMessageRepository.markStudentMessagesReadForTeacher(
+                        classroomId, studentName, now);
             }
-        }
-        if (!toSave.isEmpty()) {
-            teacherMessageRepository.saveAll(toSave);
         }
         return Map.of(
-                "updated", toSave.size(),
+                "updated", updated,
                 "markUnread", markUnread,
                 "readAt", markUnread ? "" : now.toString());
     }
@@ -669,15 +657,9 @@ public class StudentEngagementController {
     }
 
     private List<Long> listAccessibleRoomIds(UserAccount caller) {
-        List<Classroom> rooms;
-        if ("TEACHER".equalsIgnoreCase(caller.getRole())) {
-            rooms = classroomRepository.findByOwnerTeacherIdOrderByIdAsc(caller.getId());
-        } else {
-            String school = caller.getSchoolName() == null ? "" : caller.getSchoolName().trim();
-            rooms = school.isBlank()
-                    ? classroomRepository.findAll()
-                    : classroomRepository.findBySchoolNameIgnoreCaseOrderByIdAsc(school);
-        }
+        List<Classroom> rooms = "TEACHER".equalsIgnoreCase(caller.getRole())
+                ? classroomRepository.findByOwnerTeacherIdOrderByIdAsc(caller.getId())
+                : classroomRepository.findAll();
         return rooms.stream().map(Classroom::getId).toList();
     }
 
@@ -738,7 +720,9 @@ public class StudentEngagementController {
 
     private Map<String, Object> activityView(StudentActivity activity, UserAccount student, Classroom classroom) {
         Map<String, Object> map = new HashMap<>();
-        map.put("id", activity.getId());
+        Long safeId = activity.getId() != null ? activity.getId()
+                : (student != null && student.getId() != null ? -student.getId() : 0L);
+        map.put("id", safeId);
         map.put("studentId", student != null ? student.getId() : activity.getStudentId());
         map.put("studentCode", student == null || student.getStudentCode() == null ? "" : student.getStudentCode());
         map.put("interests", student == null || student.getInterests() == null ? "" : student.getInterests());

@@ -2,6 +2,7 @@ package th.ac.mju.itsci.learnzy.repository;
 
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 import th.ac.mju.itsci.learnzy.entity.TeacherMessage;
@@ -69,7 +70,42 @@ public interface TeacherMessageRepository extends JpaRepository<TeacherMessage, 
             "from TeacherMessage m where m.classroomId in :classroomIds order by m.createdAt desc")
     List<MessageSummary> findRecentSummariesByClassroomIdIn(@Param("classroomIds") Collection<Long> classroomIds, Pageable pageable);
 
-    List<TeacherMessage> findByStudentIdAndClassroomIdAndSenderOrderByCreatedAtAsc(Long studentId, Long classroomId, String sender);
-    List<TeacherMessage> findByStudentNameAndClassroomIdAndSenderOrderByCreatedAtAsc(String studentName, Long classroomId, String sender);
+    @Modifying
+    @Query("update TeacherMessage m set m.readAt = :now where m.classroomId = :classroomId and m.sender = 'TEACHER' " +
+            "and m.readAt is null and (m.unsent = false or m.unsent is null) and (m.deletedByStudent = false or m.deletedByStudent is null) " +
+            "and (m.studentId = :studentId or (m.studentId is null and lower(m.studentName) = lower(:studentName)))")
+    int markTeacherMessagesReadForStudent(@Param("classroomId") Long classroomId,
+                                          @Param("studentId") Long studentId,
+                                          @Param("studentName") String studentName,
+                                          @Param("now") LocalDateTime now);
+
+    @Modifying
+    @Query("update TeacherMessage m set m.readAt = :now where m.classroomId = :classroomId and m.sender = 'STUDENT' " +
+            "and m.readAt is null and (m.unsent = false or m.unsent is null) and (m.deletedByTeacher = false or m.deletedByTeacher is null) " +
+            "and lower(m.studentName) = lower(:studentName)")
+    int markStudentMessagesReadForTeacher(@Param("classroomId") Long classroomId,
+                                          @Param("studentName") String studentName,
+                                          @Param("now") LocalDateTime now);
+
+    @Query("select m.id from TeacherMessage m where m.classroomId = :classroomId and m.sender = 'STUDENT' " +
+            "and (m.unsent = false or m.unsent is null) and (m.deletedByTeacher = false or m.deletedByTeacher is null) " +
+            "and lower(m.studentName) = lower(:studentName) order by m.createdAt desc")
+    List<Long> findLatestStudentMessageIds(@Param("classroomId") Long classroomId,
+                                           @Param("studentName") String studentName,
+                                           Pageable pageable);
+
+    @Query("select m.id from TeacherMessage m where m.classroomId = :classroomId and m.sender = 'TEACHER' " +
+            "and (m.unsent = false or m.unsent is null) and (m.deletedByStudent = false or m.deletedByStudent is null) " +
+            "and (m.studentId = :studentId or (m.studentId is null and lower(m.studentName) = lower(:studentName))) " +
+            "order by m.createdAt desc")
+    List<Long> findLatestTeacherMessageIdsForStudent(@Param("classroomId") Long classroomId,
+                                                     @Param("studentId") Long studentId,
+                                                     @Param("studentName") String studentName,
+                                                     Pageable pageable);
+
+    @Modifying
+    @Query("update TeacherMessage m set m.readAt = null where m.id = :id")
+    int markMessageUnreadById(@Param("id") Long id);
+
     long deleteByClassroomIdIn(Collection<Long> classroomIds);
 }

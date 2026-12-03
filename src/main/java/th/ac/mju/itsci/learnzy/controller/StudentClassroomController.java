@@ -63,10 +63,7 @@ public class StudentClassroomController {
         } else if ("TEACHER".equalsIgnoreCase(user.getRole())) {
             visible = classroomRepository.findByOwnerTeacherIdOrderByIdAsc(user.getId());
         } else {
-            String school = user.getSchoolName() == null ? "" : user.getSchoolName().trim();
-            visible = school.isBlank()
-                    ? classroomRepository.findAll().stream().sorted(Comparator.comparing(Classroom::getId)).toList()
-                    : classroomRepository.findBySchoolNameIgnoreCaseOrderByIdAsc(school);
+            visible = classroomRepository.findAll().stream().sorted(Comparator.comparing(Classroom::getId)).toList();
         }
 
         return visible.stream()

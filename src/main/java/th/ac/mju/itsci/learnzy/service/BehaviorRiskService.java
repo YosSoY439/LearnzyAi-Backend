@@ -137,7 +137,8 @@ public class BehaviorRiskService {
             return base;
         }
         String normalized = normalizeForMatch(message);
-        if (normalized.length() < 16 || isBuiltInQuickPrompt(normalized)) {
+        // Require >= 50 chars so short correct derivations/formulas on the same class problem aren't falsely flagged.
+        if (normalized.length() < 50 || isBuiltInQuickPrompt(normalized)) {
             return base;
         }
 
@@ -145,14 +146,14 @@ public class BehaviorRiskService {
         for (String peerMsg : recentPeerMessages) {
             if (peerMsg == null || peerMsg.isBlank()) continue;
             String peerNorm = normalizeForMatch(peerMsg);
-            if (peerNorm.length() < 16 || isBuiltInQuickPrompt(peerNorm)) continue;
+            if (peerNorm.length() < 50 || isBuiltInQuickPrompt(peerNorm)) continue;
             double sim = computePatternSimilarity(normalized, peerNorm);
             if (sim > maxSimilarity) {
                 maxSimilarity = sim;
             }
         }
 
-        if (maxSimilarity < 0.62) {
+        if (maxSimilarity < 0.78) {
             return base;
         }
 

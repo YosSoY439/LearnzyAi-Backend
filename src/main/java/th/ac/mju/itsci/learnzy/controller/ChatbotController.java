@@ -49,7 +49,7 @@ public class ChatbotController {
     private static final Pattern TOPIC_PUNCT_TAIL = Pattern.compile("[.!?。！、]+$");
     private static final Pattern TOPIC_NORM_PUNCT = Pattern.compile("[\\s　\\p{Punct}]+");
     private static final Pattern TOPIC_NORM_THAI = Pattern.compile("[ๆฯ]");
-    private static final int MAX_CACHED_EMBEDDINGS = 2_000;
+    private static final int MAX_CACHED_EMBEDDINGS = 300;
 
     private final ClassroomRepository classroomRepository;
     private final ClassroomStudentRepository classroomStudentRepository;
@@ -66,7 +66,7 @@ public class ChatbotController {
     private final AuthService authService;
     private final ObjectMapper objectMapper;
     private final ExecutorService streamExecutor = Executors.newVirtualThreadPerTaskExecutor();
-    private final ConcurrentHashMap<Long, List<Double>> parsedEmbeddingCache = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Long, float[]> parsedEmbeddingCache = new ConcurrentHashMap<>();
 
     @PreDestroy
     void shutdownStreamExecutor() {
@@ -320,7 +320,6 @@ public class ChatbotController {
                             }
                         });
 
-                if (closed.get()) return;
                 // Flush any remaining unsanitized tail before [[LEARNZY_META:; meta.reply carries final sanitized text.
                 String rawSoFar = streamBuffer.toString();
                 int metaIdx = rawSoFar.lastIndexOf("[[LEARNZY_META:");
@@ -338,8 +337,8 @@ public class ChatbotController {
                         }
                     }
                 }
-                if (closed.get()) return;
 
+                // Always persist turn + risk/progress even if SSE client closed early, only guard emitter sends.
                 Map<String, Object> result = finalizeAndPersistTurn(
                         prepared, generated.reply(), generated.routingTier(), generated.contextCached(), false);
                 if (closed.compareAndSet(false, true)) {
@@ -407,10 +406,13 @@ public class ChatbotController {
         }
 
         List<CourseMaterial> availableMaterials = getReferenceMaterials(classroom);
-        List<String> teacherMaterialChunks = availableMaterials.stream()
+        List<String> teacherMaterialChunks = new ArrayList<>(availableMaterials.stream()
                 .map(CourseMaterial::getContentChunk)
                 .filter(Objects::nonNull)
-                .toList();
+                .toList());
+        if (classroom != null && classroom.getCoreProblemSet() != null && !classroom.getCoreProblemSet().isBlank()) {
+            teacherMaterialChunks.add(classroom.getCoreProblemSet());
+        }
 
         List<String> recentPeerMessages = List.of();
         List<String> recentOwnMessages = List.of();
@@ -497,6 +499,14 @@ public class ChatbotController {
                 faqCacheRepository.save(entry);
                 geminiService.recordFaqHit();
                 cachedFaqReply = entry.getReplyText();
+                boolean quickQuizAnswer = Boolean.TRUE.equals(request.quickQuizAnswer())
+                        || latestUserText.startsWith("ตอบ:");
+                return new PreparedChat(
+                        user, classroom, subject, scaffoldingLevel, personaKey,
+                        studentName, studentGrade, latestUserText, hasImage,
+                        Boolean.TRUE.equals(request.pastedThisTurn()), quickQuizAnswer, turnTabSwitches,
+                        learningMode, comboStreak,
+                        risk, faqEligible, faqHash, cachedFaqReply, "", List.of());
             }
         }
 
@@ -861,6 +871,9 @@ public class ChatbotController {
                 activity.setProgressByTopicJson(objectMapper.writeValueAsString(serverProgress));
             } catch (Exception ignored) { }
 
+            if (!askingOnly) {
+                activity.setAnswerCount(activity.getAnswerCount() + 1);
+            }
             if (effectiveSelfSolved) {
                 activity.setSelfSolvedCount(activity.getSelfSolvedCount() + 1);
             }
@@ -1063,7 +1076,7 @@ public class ChatbotController {
         int tagStart = rawReply.lastIndexOf("[[LEARNZY_META:");
         if (tagStart >= 0) {
             int jsonStart = tagStart + "[[LEARNZY_META:".length();
-            int tagEnd = rawReply.indexOf("]]", jsonStart);
+            int tagEnd = rawReply.lastIndexOf("]]");
             if (tagEnd > jsonStart) {
                 String jsonStr = rawReply.substring(jsonStart, tagEnd).trim();
                 stripped = (rawReply.substring(0, tagStart) + rawReply.substring(tagEnd + 2)).trim();
@@ -1104,6 +1117,9 @@ public class ChatbotController {
                         suggestedActions = parsedActions;
                     }
                 } catch (Exception ignored) { }
+            } else {
+                // Always strip truncated [[LEARNZY_META:... tail so raw JSON never leaks to students.
+                stripped = rawReply.substring(0, tagStart).trim();
             }
         }
         String clean = MathTextSanitizer.sanitize(stripped.trim());
@@ -1372,13 +1388,7 @@ public class ChatbotController {
     public boolean isPureExplanationOrHintRequest(String userText) {
         if (userText == null || userText.isBlank()) return true;
         String clean = userText.trim().toLowerCase();
-        // คำขอโจทย์ฝึกหัด คำถามทดสอบ หรือกดปุ่มข้ามไป Step ถัดไป ยังไม่ใช่การตอบคำถามของนักเรียน
-        if (clean.contains("ขอโจทย์") || clean.contains("ขอแบบฝึกหัด")
-                || clean.contains("ตั้งคำถามทดสอบ") || clean.contains("ทดสอบความเข้าใจ")
-                || clean.contains("ไป step ถัดไป")) {
-            return true;
-        }
-        // หากมีร่องรอยการตอบหรือแสดงวิธีคิด (เช่น สมการ ตัวเลขผลลัพธ์ หรือคำอธิบายเหตุผล) ไม่ถือว่าเป็นการถามเฉย ๆ
+        // ตรวจร่องรอยการตอบหรือแสดงวิธีคิดก่อน เพื่อไม่ปัดคำตอบจริงที่มีคำว่า "ขอโจทย์" ทิ้ง
         boolean hasStudentAttempt = clean.contains("=")
                 || clean.contains("ตอบ")
                 || clean.contains("ได้เท่ากับ")
@@ -1390,8 +1400,14 @@ public class ChatbotController {
                 || clean.contains("ย้ายข้าง")
                 || clean.contains("แทนค่า")
                 || clean.contains("แสดงว่า")
-                || clean.matches(".*\\d+.*") && !clean.contains("หน้า") && !clean.contains("ข้อที่") && !clean.contains("step");
+                || (clean.matches(".*\\d+.*") && !clean.contains("หน้า") && !clean.contains("ข้อที่") && !clean.contains("step"));
         if (hasStudentAttempt) return false;
+        // คำขอโจทย์ฝึกหัด คำถามทดสอบ หรือกดปุ่มข้ามไป Step ถัดไป ยังไม่ใช่การตอบคำถามของนักเรียน
+        if (clean.contains("ขอโจทย์") || clean.contains("ขอแบบฝึกหัด")
+                || clean.contains("ตั้งคำถามทดสอบ") || clean.contains("ทดสอบความเข้าใจ")
+                || clean.contains("ไป step ถัดไป")) {
+            return true;
+        }
 
         return clean.contains("อธิบาย")
                 || clean.contains("คืออะไร")
@@ -1510,8 +1526,8 @@ public class ChatbotController {
         List<ScoredMaterial> scored = new ArrayList<>();
         if (!queryVector.isEmpty()) {
             for (CourseMaterial material : ordered) {
-                List<Double> documentVector = getCachedEmbedding(material);
-                if (documentVector.isEmpty()) continue;
+                float[] documentVector = getCachedEmbedding(material);
+                if (documentVector.length == 0) continue;
                 double score = cosineSimilarity(queryVector, documentVector);
                 if (score >= MIN_MATERIAL_RELEVANCE) scored.add(new ScoredMaterial(material, score));
             }
@@ -1538,22 +1554,26 @@ public class ChatbotController {
                 || lower.contains("เนื้อหา") || lower.contains("บทเรียน") || lower.contains("สรุปให้");
     }
 
-    private List<Double> getCachedEmbedding(CourseMaterial material) {
+    private float[] getCachedEmbedding(CourseMaterial material) {
         if (material.getId() == null || material.getEmbeddingJson() == null || material.getEmbeddingJson().isBlank()) {
-            return List.of();
+            return new float[0];
         }
-        List<Double> cached = parsedEmbeddingCache.get(material.getId());
+        float[] cached = parsedEmbeddingCache.get(material.getId());
         if (cached != null) return cached;
         try {
-            List<Double> parsed = List.copyOf(objectMapper.readValue(
-                    material.getEmbeddingJson(), new TypeReference<List<Double>>() {}));
+            List<Double> parsedList = objectMapper.readValue(
+                    material.getEmbeddingJson(), new TypeReference<List<Double>>() {});
+            float[] parsed = new float[parsedList.size()];
+            for (int i = 0; i < parsedList.size(); i++) {
+                parsed[i] = parsedList.get(i).floatValue();
+            }
             if (parsedEmbeddingCache.size() >= MAX_CACHED_EMBEDDINGS) {
                 parsedEmbeddingCache.clear();
             }
             parsedEmbeddingCache.put(material.getId(), parsed);
             return parsed;
         } catch (Exception ignored) {
-            return List.of();
+            return new float[0];
         }
     }
 
@@ -1601,11 +1621,11 @@ public class ChatbotController {
         return false;
     }
 
-    private double cosineSimilarity(List<Double> first, List<Double> second) {
-        if (first.isEmpty() || first.size() != second.size()) return 0.0;
+    private double cosineSimilarity(List<Double> first, float[] second) {
+        if (first.isEmpty() || first.size() != second.length) return 0.0;
         double dot = 0.0, firstNorm = 0.0, secondNorm = 0.0;
         for (int i = 0; i < first.size(); i++) {
-            double a = first.get(i), b = second.get(i);
+            double a = first.get(i), b = second[i];
             dot += a * b; firstNorm += a * a; secondNorm += b * b;
         }
         return (firstNorm == 0.0 || secondNorm == 0.0) ? 0.0 : dot / (Math.sqrt(firstNorm) * Math.sqrt(secondNorm));

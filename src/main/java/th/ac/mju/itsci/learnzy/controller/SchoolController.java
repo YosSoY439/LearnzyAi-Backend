@@ -109,30 +109,17 @@ public class SchoolController {
         boolean isAdmin = "ADMIN".equalsIgnoreCase(caller.getRole());
         if (isAdmin && !blank(request.schoolName())) {
             String nextSchool = clean(request.schoolName());
-            String currentSchool = clean(caller.getSchoolName());
-            if (!currentSchool.isBlank() && !currentSchool.equalsIgnoreCase(nextSchool)) {
-                boolean takenByOtherAdmin = userAccountRepository
-                        .findByRoleAndSchoolNameIgnoreCaseOrderByDisplayNameAsc("ADMIN", nextSchool)
-                        .stream()
-                        .anyMatch(a -> !a.getId().equals(caller.getId()));
-                if (takenByOtherAdmin) {
-                    throw new ResponseStatusException(HttpStatus.CONFLICT, "มีโรงเรียนชื่อนี้อยู่ในระบบแล้ว");
-                }
-                List<Classroom> schoolRooms = classroomRepository.findBySchoolNameIgnoreCaseOrderByIdAsc(currentSchool);
-                for (Classroom existing : schoolRooms) {
-                    existing.setSchoolName(nextSchool);
-                }
-                classroomRepository.saveAll(schoolRooms);
-                List<UserAccount> schoolUsers = userAccountRepository.findBySchoolNameIgnoreCase(currentSchool);
-                for (UserAccount account : schoolUsers) {
-                    account.setSchoolName(nextSchool);
-                }
-                userAccountRepository.saveAll(schoolUsers);
-                caller.setSchoolName(nextSchool);
-            } else if (currentSchool.isBlank()) {
-                caller.setSchoolName(nextSchool);
-                userAccountRepository.save(caller);
+            List<Classroom> allRooms = classroomRepository.findAll();
+            for (Classroom existing : allRooms) {
+                existing.setSchoolName(nextSchool);
             }
+            classroomRepository.saveAll(allRooms);
+            List<UserAccount> allUsers = userAccountRepository.findAll();
+            for (UserAccount account : allUsers) {
+                account.setSchoolName(nextSchool);
+            }
+            userAccountRepository.saveAll(allUsers);
+            caller.setSchoolName(nextSchool);
             room.setSchoolName(nextSchool);
         } else if (blank(room.getSchoolName())) {
             room.setSchoolName(clean(caller.getSchoolName()));
@@ -184,10 +171,6 @@ public class SchoolController {
         }
         if ("TEACHER".equalsIgnoreCase(caller.getRole())) {
             return classroomRepository.findByOwnerTeacherIdOrderByIdAsc(caller.getId()).stream().findFirst().orElse(null);
-        }
-        String school = clean(caller.getSchoolName());
-        if (!school.isBlank()) {
-            return classroomRepository.findBySchoolNameIgnoreCaseOrderByIdAsc(school).stream().findFirst().orElse(null);
         }
         return classroomRepository.findFirstByOrderByIdAsc().orElse(null);
     }
@@ -282,11 +265,7 @@ public class SchoolController {
             authService.verifyClassroomAccess(admin, room);
             targetRoomIds = List.of(room.getId());
         } else {
-            String adminSchool = admin.getSchoolName() == null ? "" : admin.getSchoolName().trim();
-            if (adminSchool.isBlank()) {
-                throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "บัญชีผู้ดูแลยังไม่ได้ระบุชื่อโรงเรียน");
-            }
-            targetRoomIds = classroomRepository.findBySchoolNameIgnoreCaseOrderByIdAsc(adminSchool).stream()
+            targetRoomIds = classroomRepository.findAll().stream()
                     .map(Classroom::getId)
                     .toList();
         }
