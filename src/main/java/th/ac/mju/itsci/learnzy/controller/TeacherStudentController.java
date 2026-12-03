@@ -124,14 +124,15 @@ public class TeacherStudentController {
                 .collect(Collectors.toMap(UserAccount::getId, s -> s, (a, b) -> a));
 
         Map<Long, List<Long>> enrollmentsByStudent = buildEnrollmentsMap(schoolStudents);
+        Map<Long, String> roomNameByClassroomId = buildRoomNameMap(enrollmentsByStudent);
 
         List<StudentItemView> enrolled = schoolStudents.stream()
                 .filter(s -> enrolledIds.contains(s.getId()))
-                .map(s -> toView(s, enrollmentsByStudent))
+                .map(s -> toView(s, enrollmentsByStudent, roomNameByClassroomId))
                 .toList();
         List<StudentItemView> available = schoolStudents.stream()
                 .filter(s -> !enrolledIds.contains(s.getId()))
-                .map(s -> toView(s, enrollmentsByStudent))
+                .map(s -> toView(s, enrollmentsByStudent, roomNameByClassroomId))
                 .toList();
         List<JoinRequestItemView> pendingRequests = joinRequestRepository
                 .findByClassroomIdAndStatusOrderByRequestedAtDesc(classroomId, "PENDING").stream()
@@ -197,6 +198,38 @@ public class TeacherStudentController {
             enrollIfNeeded(classroomId, created.getId());
         }
 
+        return getClassroomRoster(authHeader, classroomId);
+    }
+
+    // 5a. เพิ่มนักเรียนที่มีอยู่ในระบบเข้าห้องเรียนพร้อมกันหลายคน (ใช้สำหรับปุ่ม Add All แยกตามห้อง/ระดับชั้น)
+    @PostMapping("/classrooms/{classroomId}/students/batch")
+    @Transactional
+    public ClassroomRosterResponse batchAddStudentsToClassroom(
+            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authHeader,
+            @PathVariable("classroomId") Long classroomId,
+            @RequestBody(required = false) BatchEnrollRequest request) {
+        UserAccount caller = authService.requireUser(authHeader, "TEACHER", "ADMIN");
+        Classroom classroom = classroomRepository.findById(classroomId)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "ไม่พบห้องเรียน"));
+        authService.verifyClassroomAccess(caller, classroom);
+        if (request == null || request.studentIds() == null || request.studentIds().isEmpty()) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "กรุณาเลือกนักเรียนอย่างน้อย 1 คน");
+        }
+        List<Long> distinctIds = request.studentIds().stream()
+                .filter(Objects::nonNull)
+                .distinct()
+                .toList();
+        if (distinctIds.size() > 500) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "เพิ่มนักเรียนพร้อมกันได้ครั้งละไม่เกิน 500 คน");
+        }
+        List<UserAccount> students = userAccountRepository.findAllById(distinctIds);
+        for (UserAccount student : students) {
+            if (!"STUDENT".equalsIgnoreCase(student.getRole())) {
+                throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "เพิ่มเข้าห้องเรียนได้เฉพาะนักเรียนเท่านั้น");
+            }
+            authService.verifySameSchool(caller, student.getSchoolName());
+            enrollIfNeeded(classroomId, student.getId());
+        }
         return getClassroomRoster(authHeader, classroomId);
     }
 
@@ -331,6 +364,29 @@ public class TeacherStudentController {
         return getClassroomRoster(authHeader, classroomId);
     }
 
+    // 7b. อนุมัติคำขอเข้าห้องเรียนที่รออยู่ทั้งหมดในห้องนี้ทีเดียว (Accept All)
+    @PostMapping("/classrooms/{classroomId}/join-requests/approve-all")
+    @Transactional
+    public ClassroomRosterResponse approveAllJoinRequests(
+            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authHeader,
+            @PathVariable("classroomId") Long classroomId) {
+        UserAccount caller = authService.requireUser(authHeader, "TEACHER", "ADMIN");
+        Classroom classroom = classroomRepository.findById(classroomId)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "ไม่พบห้องเรียน"));
+        authService.verifyClassroomAccess(caller, classroom);
+
+        List<ClassroomJoinRequest> pendingList = joinRequestRepository
+                .findByClassroomIdAndStatusOrderByRequestedAtDesc(classroomId, "PENDING");
+        LocalDateTime now = LocalDateTime.now();
+        for (ClassroomJoinRequest joinReq : pendingList) {
+            enrollIfNeeded(classroomId, joinReq.getStudentId());
+            joinReq.setStatus("APPROVED");
+            joinReq.setReviewedAt(now);
+            joinRequestRepository.save(joinReq);
+        }
+        return getClassroomRoster(authHeader, classroomId);
+    }
+
     // 8. ปฏิเสธคำขอเข้าห้องเรียนของนักเรียน
     @PostMapping("/classrooms/{classroomId}/join-requests/{requestId}/reject")
     @Transactional
@@ -391,13 +447,36 @@ public class TeacherStudentController {
                 ));
     }
 
-    private List<StudentItemView> toViews(List<UserAccount> students) {
-        Map<Long, List<Long>> enrollments = buildEnrollmentsMap(students);
-        return students.stream().map(s -> toView(s, enrollments)).toList();
+    private Map<Long, String> buildRoomNameMap(Map<Long, List<Long>> enrollmentsByStudent) {
+        Set<Long> allClassroomIds = enrollmentsByStudent.values().stream()
+                .flatMap(List::stream)
+                .collect(Collectors.toSet());
+        if (allClassroomIds.isEmpty()) return Map.of();
+        Map<Long, String> map = new HashMap<>();
+        for (Classroom room : classroomRepository.findAllById(allClassroomIds)) {
+            if (room.getRoomName() != null && !room.getRoomName().isBlank()) {
+                map.put(room.getId(), room.getRoomName().trim());
+            }
+        }
+        return map;
     }
 
-    private StudentItemView toView(UserAccount student, Map<Long, List<Long>> enrollmentsByStudent) {
+    private List<StudentItemView> toViews(List<UserAccount> students) {
+        Map<Long, List<Long>> enrollments = buildEnrollmentsMap(students);
+        Map<Long, String> roomNameByClassroomId = buildRoomNameMap(enrollments);
+        return students.stream().map(s -> toView(s, enrollments, roomNameByClassroomId)).toList();
+    }
+
+    private StudentItemView toView(UserAccount student,
+                                   Map<Long, List<Long>> enrollmentsByStudent,
+                                   Map<Long, String> roomNameByClassroomId) {
         List<Long> classroomIds = enrollmentsByStudent.getOrDefault(student.getId(), List.of());
+        List<String> roomNames = classroomIds.stream()
+                .map(roomNameByClassroomId::get)
+                .filter(name -> name != null && !name.isBlank())
+                .distinct()
+                .sorted()
+                .toList();
         return new StudentItemView(
                 student.getId(),
                 student.getUsername(),
@@ -407,14 +486,17 @@ public class TeacherStudentController {
                 student.getInterests() == null ? "" : student.getInterests(),
                 student.getAvatarData() == null ? "" : student.getAvatarData(),
                 student.isPasswordless(),
-                classroomIds
+                classroomIds,
+                roomNames
         );
     }
 
     public record CreateStudentRequest(String displayName, String studentCode, String gradeLevel, String interests, Long classroomId) {}
     public record EnrollStudentRequest(Long studentId, String displayName, String studentCode, String gradeLevel, String interests) {}
+    public record BatchEnrollRequest(List<Long> studentIds) {}
     public record StudentItemView(Long id, String username, String displayName, String studentCode,
-                                  String gradeLevel, String interests, String avatarData, boolean passwordless, List<Long> classroomIds) {}
+                                  String gradeLevel, String interests, String avatarData, boolean passwordless,
+                                  List<Long> classroomIds, List<String> roomNames) {}
     public record JoinRequestItemView(Long id, Long classroomId, Long studentId, String studentName,
                                       String studentCode, String gradeLevel, String status, String requestedAt) {}
     public record ClassroomRosterResponse(Long classroomId, List<StudentItemView> enrolledStudents,

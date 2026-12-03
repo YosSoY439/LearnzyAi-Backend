@@ -1269,4 +1269,80 @@ class LearnZyFeatureTests {
                                 Map.of("createdAt", java.time.LocalDateTime.of(2026, 12, 2, 18, 3, 32)));
                 assertEquals("{\"createdAt\":\"2026-12-02T18:03:32Z\"}", json);
         }
+
+        @Test
+        void approveAllJoinRequestsAndBatchEnrollByRoomWork() {
+                String adminBearer = "Bearer " + authService.login("admin1", "1234").token();
+                String suffix = String.valueOf(System.currentTimeMillis());
+                SchoolUserController.TeacherView teacher = schoolUserController.createTeacher(
+                                adminBearer,
+                                new SchoolUserController.CreateTeacherRequest("t_bulk_" + suffix, "1234",
+                                                "ครูทดสอบ-" + suffix, "โรงเรียนสาธิต LearnZy"));
+                String teacherBearer = "Bearer " + authService.login("t_bulk_" + suffix, "1234").token();
+
+                Classroom roomA = new Classroom();
+                roomA.setSubjectName("คณิตศาสตร์");
+                roomA.setGradeLevel("ม.5");
+                roomA.setRoomName("ม.5/9");
+                roomA.setPersonaTone("เป็นกันเอง ชวนคิด");
+                roomA.setScaffoldingLevel(2);
+                Classroom savedRoomA = teacherController.createClassroom(teacherBearer, roomA);
+
+                Classroom roomB = new Classroom();
+                roomB.setSubjectName("ฟิสิกส์");
+                roomB.setGradeLevel("ม.5");
+                roomB.setRoomName("ม.5/10");
+                roomB.setPersonaTone("เป็นกันเอง ชวนคิด");
+                roomB.setScaffoldingLevel(2);
+                Classroom savedRoomB = teacherController.createClassroom(teacherBearer, roomB);
+
+                SchoolUserController.StudentView s1 = schoolUserController.createStudent(
+                                adminBearer,
+                                new SchoolUserController.CreateSchoolStudentRequest("นักเรียนA-" + suffix, "901" + suffix.substring(suffix.length() - 3), "ม.5",
+                                                "โรงเรียนสาธิต LearnZy"));
+                SchoolUserController.StudentView s2 = schoolUserController.createStudent(
+                                adminBearer,
+                                new SchoolUserController.CreateSchoolStudentRequest("นักเรียนB-" + suffix, "902" + suffix.substring(suffix.length() - 3), "ม.5",
+                                                "โรงเรียนสาธิต LearnZy"));
+                try {
+                        String s1Bearer = "Bearer " + authService.enterAsStudent(s1.id()).token();
+                        String s2Bearer = "Bearer " + authService.enterAsStudent(s2.id()).token();
+
+                        studentClassroomController.submitJoinRequest(s1Bearer,
+                                        new StudentClassroomController.JoinCodeRequest(savedRoomA.getJoinCode()));
+                        studentClassroomController.submitJoinRequest(s2Bearer,
+                                        new StudentClassroomController.JoinCodeRequest(savedRoomA.getJoinCode()));
+
+                        TeacherStudentController.ClassroomRosterResponse beforeApprove = teacherStudentController
+                                        .getClassroomRoster(teacherBearer, savedRoomA.getId());
+                        assertEquals(2, beforeApprove.pendingRequests().size());
+
+                        // Accept All อนุมัติทั้ง 2 คนพร้อมกัน
+                        TeacherStudentController.ClassroomRosterResponse afterApproveAll = teacherStudentController
+                                        .approveAllJoinRequests(teacherBearer, savedRoomA.getId());
+                        assertEquals(0, afterApproveAll.pendingRequests().size());
+                        assertEquals(2, afterApproveAll.enrolledStudents().size());
+
+                        // ห้อง B ต้องเห็น roomNames = ["ม.5/9"] ของนักเรียนทั้ง 2 คน
+                        TeacherStudentController.ClassroomRosterResponse rosterB = teacherStudentController
+                                        .getClassroomRoster(teacherBearer, savedRoomB.getId());
+                        List<TeacherStudentController.StudentItemView> fromRoom59 = rosterB.availableStudents().stream()
+                                        .filter(st -> st.roomNames() != null && st.roomNames().contains("ม.5/9"))
+                                        .toList();
+                        assertEquals(2, fromRoom59.size());
+
+                        // Batch Add All เพิ่มทั้ง 2 คนเข้าห้อง B ในครั้งเดียว
+                        TeacherStudentController.ClassroomRosterResponse afterBatch = teacherStudentController
+                                        .batchAddStudentsToClassroom(teacherBearer, savedRoomB.getId(),
+                                                        new TeacherStudentController.BatchEnrollRequest(
+                                                                        fromRoom59.stream().map(TeacherStudentController.StudentItemView::id).toList()));
+                        assertEquals(2, afterBatch.enrolledStudents().size());
+                } finally {
+                        teacherStudentController.deleteStudent(adminBearer, s1.id());
+                        teacherStudentController.deleteStudent(adminBearer, s2.id());
+                        teacherController.deleteClassroom(teacherBearer, savedRoomA.getId());
+                        teacherController.deleteClassroom(teacherBearer, savedRoomB.getId());
+                        schoolUserController.deleteTeacher(adminBearer, teacher.id());
+                }
+        }
 }
