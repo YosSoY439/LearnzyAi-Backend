@@ -1437,4 +1437,20 @@ class LearnZyFeatureTests {
                         schoolUserController.deleteTeacher(adminBearer, teacher.id());
                 }
         }
+
+        @Test
+        void consolidateProgressByChapterSyncsSubjectProgressWithChapters() {
+                Classroom room = new Classroom();
+                room.setSubjectName("ภาษาอังกฤษ");
+
+                Map<String, Integer> raw = new java.util.LinkedHashMap<>();
+                raw.put("lesson-ภาษาอังกฤษ", 0);
+                raw.put("lesson-conditional-sentences", 60);
+                raw.put("lesson-passive-voice", 20);
+
+                Map<String, Integer> consolidated = chatbotController.consolidateProgressByChapter(raw, room);
+                assertEquals(60, consolidated.get("lesson-conditional-sentences"));
+                assertEquals(20, consolidated.get("lesson-passive-voice"));
+                assertEquals(40, consolidated.get("lesson-ภาษาอังกฤษ"));
+        }
 }

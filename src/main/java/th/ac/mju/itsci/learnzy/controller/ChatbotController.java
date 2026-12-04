@@ -930,6 +930,7 @@ public class ChatbotController {
                 // แสดงบทเรียนที่กำลังเรียนอยู่โดยไม่เพิ่มคะแนน (คงค่าเดิมหรือเริ่มที่ 0%)
                 serverProgress.putIfAbsent(resolvedTopicKey, prev);
             }
+            syncSubjectProgress(serverProgress, prepared.classroom());
             try {
                 activity.setProgressByTopicJson(objectMapper.writeValueAsString(serverProgress));
             } catch (Exception ignored) { }
@@ -1228,7 +1229,24 @@ public class ChatbotController {
             int clamped = Math.max(0, Math.min(100, entry.getValue()));
             consolidated.merge(chapter.key(), clamped, Math::max);
         }
+        syncSubjectProgress(consolidated, classroom);
         return consolidated;
+    }
+
+    // คงความคืบหน้าของรายวิชาให้สะท้อนค่าเฉลี่ยของบทเรียนย่อยเมื่อมีบทเรียนย่อยอยู่แล้ว (กันรายวิชาค้าง 0%)
+    private void syncSubjectProgress(Map<String, Integer> progress, Classroom classroom) {
+        if (progress == null || progress.isEmpty() || classroom == null) return;
+        String subject = classroom.getSubjectName() == null ? "" : classroom.getSubjectName().trim();
+        if (subject.isBlank()) return;
+        String subjectKey = toChapterKey(subject);
+        if (!progress.containsKey(subjectKey)) return;
+        List<Integer> chapterValues = progress.entrySet().stream()
+                .filter(e -> !e.getKey().equals(subjectKey) && e.getValue() != null)
+                .map(Map.Entry::getValue)
+                .toList();
+        if (chapterValues.isEmpty()) return;
+        int avg = (int) Math.round(chapterValues.stream().mapToInt(Integer::intValue).average().orElse(0.0));
+        progress.put(subjectKey, Math.max(0, Math.min(100, avg)));
     }
 
     public List<String> extractCanonicalChapters(Classroom classroom) {
