@@ -231,9 +231,9 @@ public class GeminiService {
         String cachedContentName = preferFallbackFirst ? null : tryResolveContextCache(preferredUrl, systemPrompt);
         boolean usedContextCache = cachedContentName != null;
 
-        Map<String, Object> inlineRequestBody = buildChatRequestBody(systemPrompt, contents, null, 2_000, 0.25);
+        Map<String, Object> inlineRequestBody = buildChatRequestBody(systemPrompt, contents, null, 4_096, 0.25);
         Map<String, Object> primaryRequestBody = usedContextCache
-                ? buildChatRequestBody(systemPrompt, contents, cachedContentName, 2_000, 0.25)
+                ? buildChatRequestBody(systemPrompt, contents, cachedContentName, 4_096, 0.25)
                 : inlineRequestBody;
 
         try {
@@ -254,7 +254,7 @@ public class GeminiService {
                             + "); retrying with extracted text context only");
                     List<Object> textOnlyContents = stripFileDataParts(contents);
                     Map<String, Object> textOnlyBody = buildChatRequestBody(
-                            systemPrompt, textOnlyContents, null, 2_000, 0.25);
+                            systemPrompt, textOnlyContents, null, 4_096, 0.25);
                     usedContextCache = false;
                     rawResponse = generateContentWithRetry(
                             textOnlyBody, textOnlyBody, tier, preferFallbackFirst);
@@ -394,7 +394,7 @@ public class GeminiService {
 
         String cachedContentName = tryResolveContextCache(targetUrl, systemPrompt);
         boolean usedContextCache = cachedContentName != null;
-        Map<String, Object> requestBody = buildChatRequestBody(systemPrompt, contents, cachedContentName, 2_000, 0.25);
+        Map<String, Object> requestBody = buildChatRequestBody(systemPrompt, contents, cachedContentName, 4_096, 0.25);
 
         boolean emittedAnyChunk = false;
         try {
@@ -429,6 +429,7 @@ public class GeminiService {
 
             StringBuilder fullReply = new StringBuilder();
             JsonNode lastUsageRoot = null;
+            String lastFinishReason = "";
             long streamDeadline = System.currentTimeMillis() + 90_000L;
             try (InputStream bodyStream = response.body();
                  BufferedReader reader = new BufferedReader(
@@ -446,6 +447,9 @@ public class GeminiService {
                     JsonNode chunkRoot = objectMapper.readTree(payload);
                     if (chunkRoot.has("usageMetadata"))
                         lastUsageRoot = chunkRoot;
+                    String chunkFinish = chunkRoot.path("candidates").path(0).path("finishReason").asText("");
+                    if (!chunkFinish.isBlank())
+                        lastFinishReason = chunkFinish;
                     String chunkText = extractChatText(chunkRoot);
                     if (!chunkText.isEmpty()) {
                         fullReply.append(chunkText);
@@ -464,6 +468,27 @@ public class GeminiService {
                 if (onChunk != null && fallback.reply() != null)
                     onChunk.accept(fallback.reply());
                 return fallback;
+            }
+            for (int continuation = 0; continuation < 2
+                    && needsChatContinuation(fullReply.toString(), lastFinishReason); continuation++) {
+                List<Object> continuedContents = new ArrayList<>(contents);
+                continuedContents.add(Map.of("role", "model", "parts", List.of(Map.of("text", fullReply.toString()))));
+                continuedContents.add(Map.of("role", "user", "parts", List.of(Map.of(
+                        "text", "คำตอบก่อนหน้าหยุดก่อนจบ ให้ต่อจากตำแหน่งที่หยุดทันที ห้ามเริ่มใหม่หรือพูดซ้ำ "
+                                + "ทำประโยคและขั้นตอนที่ค้างอยู่ให้สมบูรณ์ ปิด Markdown ตัวหนาที่ยังเปิดอยู่ แล้วจบคำตอบให้ครบถ้วน"))));
+                Map<String, Object> continuationRequest = buildChatRequestBody(systemPrompt, continuedContents, null,
+                        1_500, 0.3);
+                JsonNode continuationRoot = objectMapper.readTree(generateContentWithRetry(
+                        continuationRequest, continuationRequest, tier, false));
+                recordUsage(continuationRoot);
+                String continuationText = extractChatText(continuationRoot);
+                if (continuationText.isBlank())
+                    break;
+                String delta = "\n" + continuationText.stripLeading();
+                fullReply.append(delta);
+                if (onChunk != null)
+                    onChunk.accept(delta);
+                lastFinishReason = continuationRoot.path("candidates").path(0).path("finishReason").asText("");
             }
             return new ChatGenerationResult(fullReply.toString(), tier.name(), usedContextCache);
         } catch (Exception streamError) {
