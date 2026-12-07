@@ -1732,4 +1732,180 @@ class LearnZyFeatureTests {
                         schoolUserController.deleteTeacher(adminBearer, teacher.id());
                 }
         }
+
+        @Test
+        void pdpaAdminLockBlocksPrivateStudentChatsAndAttachmentsWhileAllowingSummaryAndTeacherOwner() {
+                String adminBearer = "Bearer " + authService.login("admin1", "1234").token();
+                String suffix = String.valueOf(System.currentTimeMillis());
+                String studentName = "น้องพีดีพีเอ-" + suffix;
+
+                SchoolUserController.TeacherView teacher = schoolUserController.createTeacher(
+                                adminBearer,
+                                new SchoolUserController.CreateTeacherRequest("t_pdpa_" + suffix, "1234",
+                                                "ครูพีดีพีเอ-" + suffix, "โรงเรียนสาธิต LearnZy"));
+                String teacherBearer = "Bearer " + authService.login("t_pdpa_" + suffix, "1234").token();
+                SchoolUserController.StudentView student = schoolUserController.createStudent(
+                                adminBearer,
+                                new SchoolUserController.CreateSchoolStudentRequest(studentName, "", "ม.5",
+                                                "โรงเรียนสาธิต LearnZy"));
+
+                Classroom room = new Classroom();
+                room.setSubjectName("PDPA-" + suffix);
+                room.setGradeLevel("ม.5");
+                room.setRoomName("ม.5/8");
+                room.setPersonaTone("ชวนคิด");
+                room.setScaffoldingLevel(2);
+                Classroom savedRoom = teacherController.createClassroom(teacherBearer, room);
+
+                teacherStudentController.addStudentToClassroom(
+                                teacherBearer, savedRoom.getId(),
+                                new TeacherStudentController.EnrollStudentRequest(student.id(), null, null, null, null));
+
+                StudentActivity activity = new StudentActivity();
+                activity.setStudentId(student.id());
+                activity.setStudentName(studentName);
+                activity.setGradeLevel("ม.5");
+                activity.setClassroomId(savedRoom.getId());
+                activity.setAnswerCount(1);
+                StudentActivity savedActivity = activityRepository.save(activity);
+
+                TutorChatMessage chatMsg = new TutorChatMessage();
+                chatMsg.setStudentId(student.id());
+                chatMsg.setClassroomId(savedRoom.getId());
+                chatMsg.setStudentName(studentName);
+                chatMsg.setRole("user");
+                chatMsg.setContent("ช่วยดูวิธีคิดข้อนี้หน่อยค่ะ");
+                tutorChatMessageRepository.save(chatMsg);
+
+                try {
+                        String studentBearer = "Bearer " + authService.enterAsStudent(student.id()).token();
+                        byte[] attachmentBytes = "pdpa-attachment-content".getBytes(StandardCharsets.UTF_8);
+                        MockMultipartFile attachmentFile = new MockMultipartFile(
+                                        "file", "note-" + suffix + ".txt", "text/plain", attachmentBytes);
+                        StudentEngagementController.MessageView sentMsg = engagementController.sendStudentAttachment(
+                                        studentBearer, studentName, "ม.5", savedRoom.getId(), "แนบโน้ตคำถาม", attachmentFile);
+
+                        // PDPA 5.2: ADMIN gets 403 FORBIDDEN on all private student chat / inbox / attachment endpoints
+                        ResponseStatusException transcriptEx = assertThrows(ResponseStatusException.class,
+                                        () -> analyticsController.getStudentChatTranscript(adminBearer, savedActivity.getId()));
+                        assertEquals(HttpStatus.FORBIDDEN, transcriptEx.getStatusCode());
+
+                        ResponseStatusException historyEx = assertThrows(ResponseStatusException.class,
+                                        () -> engagementController.studentHistory(adminBearer, studentName, savedRoom.getId()));
+                        assertEquals(HttpStatus.FORBIDDEN, historyEx.getStatusCode());
+
+                        ResponseStatusException inboxEx = assertThrows(ResponseStatusException.class,
+                                        () -> engagementController.teacherInbox(adminBearer, savedRoom.getId()));
+                        assertEquals(HttpStatus.FORBIDDEN, inboxEx.getStatusCode());
+
+                        ResponseStatusException attachEx = assertThrows(ResponseStatusException.class,
+                                        () -> engagementController.downloadChatAttachment(adminBearer, sentMsg.id()));
+                        assertEquals(HttpStatus.FORBIDDEN, attachEx.getStatusCode());
+
+                        // ADMIN can still view aggregated classroom summary
+                        Map<String, Object> adminSummary = analyticsController.getClassroomSummary(adminBearer, savedRoom.getId());
+                        assertTrue(((Number) adminSummary.get("totalStudents")).intValue() >= 1);
+
+                        // Owning TEACHER succeeds on all 4 endpoints
+                        Map<String, Object> transcript = analyticsController.getStudentChatTranscript(
+                                        teacherBearer, savedActivity.getId());
+                        @SuppressWarnings("unchecked")
+                        List<Map<String, Object>> transcriptMessages = (List<Map<String, Object>>) transcript.get("messages");
+                        assertNotNull(transcriptMessages);
+                        assertFalse(transcriptMessages.isEmpty());
+
+                        List<StudentEngagementController.MessageView> teacherViewHistory = engagementController
+                                        .studentHistory(teacherBearer, studentName, savedRoom.getId());
+                        assertTrue(teacherViewHistory.stream().anyMatch(m -> m.id().equals(sentMsg.id())));
+
+                        List<StudentEngagementController.MessageView> inbox = engagementController.teacherInbox(
+                                        teacherBearer, savedRoom.getId());
+                        assertTrue(inbox.stream().anyMatch(m -> m.id().equals(sentMsg.id())));
+
+                        ResponseEntity<byte[]> downloaded = engagementController.downloadChatAttachment(
+                                        teacherBearer, sentMsg.id());
+                        assertEquals(HttpStatus.OK, downloaded.getStatusCode());
+                        assertArrayEquals(attachmentBytes, downloaded.getBody());
+                } finally {
+                        schoolUserController.deleteStudent(adminBearer, student.id());
+                        teacherController.deleteClassroom(teacherBearer, savedRoom.getId());
+                        schoolUserController.deleteTeacher(adminBearer, teacher.id());
+                }
+        }
+
+        @Test
+        void goalItemAwardProgressResolvesStudentIdAndIsolatesTargetClassroom() {
+                String adminBearer = "Bearer " + authService.login("admin1", "1234").token();
+                String suffix = String.valueOf(System.currentTimeMillis());
+                String studentName = "น้องเป้าหมาย-" + suffix;
+
+                SchoolUserController.TeacherView teacher = schoolUserController.createTeacher(
+                                adminBearer,
+                                new SchoolUserController.CreateTeacherRequest("t_gx_" + suffix, "1234",
+                                                "ครูห้องคู่-" + suffix, "โรงเรียนสาธิต LearnZy"));
+                String teacherBearer = "Bearer " + authService.login("t_gx_" + suffix, "1234").token();
+                SchoolUserController.StudentView student = schoolUserController.createStudent(
+                                adminBearer,
+                                new SchoolUserController.CreateSchoolStudentRequest(studentName, "", "ม.5",
+                                                "โรงเรียนสาธิต LearnZy"));
+
+                Classroom roomA = new Classroom();
+                roomA.setSubjectName("GoalA-" + suffix);
+                roomA.setGradeLevel("ม.5");
+                roomA.setRoomName("ม.5/1");
+                roomA.setPersonaTone("ชวนคิด");
+                roomA.setScaffoldingLevel(2);
+                Classroom savedRoomA = teacherController.createClassroom(teacherBearer, roomA);
+
+                Classroom roomB = new Classroom();
+                roomB.setSubjectName("GoalB-" + suffix);
+                roomB.setGradeLevel("ม.5");
+                roomB.setRoomName("ม.5/2");
+                roomB.setPersonaTone("ชวนคิด");
+                roomB.setScaffoldingLevel(2);
+                Classroom savedRoomB = teacherController.createClassroom(teacherBearer, roomB);
+
+                teacherStudentController.addStudentToClassroom(
+                                teacherBearer, savedRoomA.getId(),
+                                new TeacherStudentController.EnrollStudentRequest(student.id(), null, null, null, null));
+                teacherStudentController.addStudentToClassroom(
+                                teacherBearer, savedRoomB.getId(),
+                                new TeacherStudentController.EnrollStudentRequest(student.id(), null, null, null, null));
+
+                try {
+                        String studentBearer = "Bearer " + authService.enterAsStudent(student.id()).token();
+
+                        StudentGoalItemController.GoalItemView initializedA = goalItemController.updateGoalItem(
+                                        studentBearer,
+                                        new StudentGoalItemController.GoalItemUpdateRequest(
+                                                        studentName, savedRoomA.getId(), "วิศวกรรมคอมพิวเตอร์", "rocket"));
+                        assertEquals(student.id(), initializedA.studentId());
+                        assertEquals(0, initializedA.xp());
+
+                        StudentGoalItemController.GoalItemView awardedA = goalItemController.awardProgress(
+                                        teacherBearer,
+                                        new StudentGoalItemController.GoalAwardRequest(
+                                                        studentName, savedRoomA.getId(), 35, false));
+                        assertEquals(initializedA.id(), awardedA.id());
+                        assertEquals(student.id(), awardedA.studentId());
+                        assertEquals(savedRoomA.getId(), awardedA.classroomId());
+                        assertEquals(35, awardedA.xp());
+                        assertEquals(1, awardedA.honestTurns());
+
+                        List<StudentGoalItemController.GoalItemView> roomAGoals = goalItemController.listForTeacher(
+                                        teacherBearer, savedRoomA.getId());
+                        assertEquals(1, roomAGoals.size());
+                        assertEquals(student.id(), roomAGoals.get(0).studentId());
+                        assertEquals(35, roomAGoals.get(0).xp());
+
+                        StudentGoalItemController.GoalItemView roomBGoal = goalItemController.getGoalItem(
+                                        studentBearer, studentName, savedRoomB.getId());
+                        assertEquals(0, roomBGoal.xp());
+                } finally {
+                        schoolUserController.deleteStudent(adminBearer, student.id());
+                        teacherController.deleteClassroom(teacherBearer, savedRoomA.getId());
+                        teacherController.deleteClassroom(teacherBearer, savedRoomB.getId());
+                        schoolUserController.deleteTeacher(adminBearer, teacher.id());
+                }
+        }
 }

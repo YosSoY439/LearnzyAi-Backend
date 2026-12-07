@@ -334,11 +334,23 @@ public class ChatbotController {
                             String current = streamBuffer.toString();
                             int metaIdx = findFirstMetaStart(current);
                             int safeEnd = metaIdx >= 0 ? metaIdx : Math.max(0, current.length() - 20);
-                            int openPlaceholder = current.indexOf("{{", emittedLength[0]);
-                            if (openPlaceholder >= 0 && openPlaceholder < safeEnd) {
-                                int closePlaceholder = current.indexOf("}}", openPlaceholder + 2);
-                                if (closePlaceholder < 0 || closePlaceholder + 2 > safeEnd) {
-                                    safeEnd = openPlaceholder;
+                            int searchFrom = emittedLength[0];
+                            while (searchFrom < safeEnd) {
+                                int openPlaceholder = current.indexOf("{{", searchFrom);
+                                if (openPlaceholder < 0 || openPlaceholder >= safeEnd) {
+                                    break;
+                                }
+                                String tail = current.substring(openPlaceholder);
+                                // Only hold back if this {{ could be {{STUDENT_NAME}}; never stall on math braces like {{x}}.
+                                if ("{{STUDENT_NAME}}".startsWith(tail) || tail.startsWith("{{STUDENT_NAME}}")) {
+                                    int closePlaceholder = current.indexOf("}}", openPlaceholder + 2);
+                                    if (closePlaceholder < 0 || closePlaceholder + 2 > safeEnd) {
+                                        safeEnd = openPlaceholder;
+                                        break;
+                                    }
+                                    searchFrom = closePlaceholder + 2;
+                                } else {
+                                    searchFrom = openPlaceholder + 2;
                                 }
                             }
                             if (safeEnd > emittedLength[0]) {
@@ -361,6 +373,7 @@ public class ChatbotController {
                 // Flush any remaining unsanitized tail before [[LEARNZY_META:; meta.reply carries final sanitized text.
                 String rawSoFar = streamBuffer.toString();
                 int metaIdx = findFirstMetaStart(rawSoFar);
+                if (metaIdx < 0) metaIdx = findTrailingPartialMetaStart(rawSoFar);
                 int rawEnd = metaIdx >= 0 ? metaIdx : rawSoFar.length();
                 if (rawEnd > emittedLength[0] && !closed.get()) {
                     String tail = personalizeReply(rawSoFar.substring(emittedLength[0], rawEnd), prepared.studentName());
@@ -1173,6 +1186,18 @@ public class ChatbotController {
         return (idx > 0 && text.charAt(idx - 1) == '[') ? idx - 1 : idx;
     }
 
+    private static int findTrailingPartialMetaStart(String text) {
+        if (text == null || text.isEmpty()) return -1;
+        int lastBracket = text.lastIndexOf('[');
+        if (lastBracket < 0) return -1;
+        int start = (lastBracket > 0 && text.charAt(lastBracket - 1) == '[') ? lastBracket - 1 : lastBracket;
+        String tail = text.substring(start).stripTrailing();
+        if (tail.length() >= 2 && ("[[LEARNZY_META:".startsWith(tail) || "[LEARNZY_META:".startsWith(tail))) {
+            return start;
+        }
+        return -1;
+    }
+
     private static int findLastMetaTagStart(String text) {
         int singleIdx = text.lastIndexOf("[LEARNZY_META:");
         if (singleIdx < 0) return -1;
@@ -1297,6 +1322,11 @@ public class ChatbotController {
                 stripped = (doubleClose >= 0
                         ? normalized.substring(0, tagStart) + normalized.substring(doubleClose + 2)
                         : normalized.substring(0, tagStart)).trim();
+            }
+        } else {
+            int partialTail = findTrailingPartialMetaStart(normalized);
+            if (partialTail >= 0) {
+                stripped = normalized.substring(0, partialTail).trim();
             }
         }
         String clean = MathTextSanitizer.sanitize(stripped.trim());

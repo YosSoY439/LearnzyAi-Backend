@@ -295,7 +295,7 @@ public class StudentEngagementController {
             @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authHeader,
             @RequestParam(name = "studentName", required = false) String studentName,
             @RequestParam(name = "classroomId", required = false) Long classroomId) {
-        UserAccount user = authService.requireUser(authHeader, "STUDENT", "TEACHER", "ADMIN");
+        UserAccount user = authService.requireUser(authHeader, "STUDENT", "TEACHER");
         if (classroomId == null) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "กรุณาระบุห้องเรียน");
         }
@@ -360,7 +360,7 @@ public class StudentEngagementController {
     public List<MessageView> teacherInbox(
             @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authHeader,
             @RequestParam(name = "classroomId", required = false) Long classroomId) {
-        UserAccount caller = authService.requireUser(authHeader, "TEACHER", "ADMIN");
+        UserAccount caller = authService.requireUser(authHeader, "TEACHER");
         List<TeacherMessageRepository.MessageSummary> rows;
         if (classroomId != null) {
             Classroom room = classroomRepository.findById(classroomId)
@@ -408,9 +408,8 @@ public class StudentEngagementController {
         UserAccount caller = authService.requireUser(authHeader, "TEACHER", "ADMIN");
         validateMessage(request);
         verifyClassroomTeachingOwner(caller, request.classroomId());
-        Long targetStudentId = request.studentId() != null
-                ? request.studentId()
-                : resolveEnrolledStudentIdByName(request.classroomId(), request.studentName().trim());
+        Long targetStudentId = resolveTargetStudentId(
+                request.classroomId(), request.studentId(), request.studentName().trim());
         TeacherMessage reply = new TeacherMessage();
         reply.setStudentId(targetStudentId);
         reply.setStudentName(request.studentName().trim());
@@ -433,9 +432,7 @@ public class StudentEngagementController {
         UserAccount caller = authService.requireUser(authHeader, "TEACHER", "ADMIN");
         requireStudentName(studentName);
         verifyClassroomTeachingOwner(caller, classroomId);
-        Long targetStudentId = studentId != null
-                ? studentId
-                : resolveEnrolledStudentIdByName(classroomId, studentName.trim());
+        Long targetStudentId = resolveTargetStudentId(classroomId, studentId, studentName.trim());
         TeacherMessage reply = buildAttachmentMessage(
                 targetStudentId, studentName.trim(), gradeLevel, classroomId, "TEACHER", message, file);
         return messageView(teacherMessageRepository.save(reply));
@@ -622,7 +619,7 @@ public class StudentEngagementController {
     public ResponseEntity<byte[]> downloadChatAttachment(
             @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authHeader,
             @PathVariable("messageId") Long messageId) {
-        UserAccount caller = authService.requireUser(authHeader, "STUDENT", "TEACHER", "ADMIN");
+        UserAccount caller = authService.requireUser(authHeader, "STUDENT", "TEACHER");
         TeacherMessage msg = teacherMessageRepository.findById(messageId)
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "ไม่พบไฟล์แนบ"));
         if (msg.isUnsent() || msg.getAttachmentData() == null || msg.getAttachmentData().length == 0) {
@@ -702,6 +699,16 @@ public class StudentEngagementController {
                 ? classroomRepository.findByOwnerTeacherIdOrderByIdAsc(caller.getId())
                 : classroomRepository.findAll();
         return rooms.stream().map(Classroom::getId).toList();
+    }
+
+    private Long resolveTargetStudentId(Long classroomId, Long studentId, String studentName) {
+        if (studentId != null) {
+            if (!classroomStudentRepository.existsByClassroomIdAndStudentId(classroomId, studentId)) {
+                throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "นักเรียนไม่ได้ลงทะเบียนในห้องเรียนนี้");
+            }
+            return studentId;
+        }
+        return resolveEnrolledStudentIdByName(classroomId, studentName);
     }
 
     private Long resolveEnrolledStudentIdByName(Long classroomId, String studentName) {

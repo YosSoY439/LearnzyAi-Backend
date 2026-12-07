@@ -1,16 +1,19 @@
 package th.ac.mju.itsci.learnzy.controller;
 
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.server.ResponseStatusException;
 import th.ac.mju.itsci.learnzy.entity.Classroom;
+import th.ac.mju.itsci.learnzy.entity.ClassroomStudent;
 import th.ac.mju.itsci.learnzy.entity.StudentGoalItem;
 import th.ac.mju.itsci.learnzy.entity.UserAccount;
 import th.ac.mju.itsci.learnzy.repository.ClassroomRepository;
 import th.ac.mju.itsci.learnzy.repository.ClassroomStudentRepository;
 import th.ac.mju.itsci.learnzy.repository.StudentGoalItemRepository;
+import th.ac.mju.itsci.learnzy.repository.UserAccountRepository;
 import th.ac.mju.itsci.learnzy.service.AuthService;
 
 import java.time.LocalDateTime;
@@ -33,15 +36,26 @@ public class StudentGoalItemController {
     private final StudentGoalItemRepository goalItemRepository;
     private final ClassroomRepository classroomRepository;
     private final ClassroomStudentRepository classroomStudentRepository;
+    private final UserAccountRepository userAccountRepository;
     private final AuthService authService;
 
     public StudentGoalItemController(StudentGoalItemRepository goalItemRepository,
                                      ClassroomRepository classroomRepository,
                                      ClassroomStudentRepository classroomStudentRepository,
                                      AuthService authService) {
+        this(goalItemRepository, classroomRepository, classroomStudentRepository, null, authService);
+    }
+
+    @Autowired
+    public StudentGoalItemController(StudentGoalItemRepository goalItemRepository,
+                                     ClassroomRepository classroomRepository,
+                                     ClassroomStudentRepository classroomStudentRepository,
+                                     UserAccountRepository userAccountRepository,
+                                     AuthService authService) {
         this.goalItemRepository = goalItemRepository;
         this.classroomRepository = classroomRepository;
         this.classroomStudentRepository = classroomStudentRepository;
+        this.userAccountRepository = userAccountRepository;
         this.authService = authService;
     }
 
@@ -101,7 +115,8 @@ public class StudentGoalItemController {
         }
         verifyGoalClassroomAccess(user, request.classroomId());
         String effectiveName = resolveName(request.studentName(), user);
-        StudentGoalItem item = findOrCreate(null, effectiveName, request.classroomId());
+        Long studentId = resolveEnrolledStudentIdByName(request.classroomId(), effectiveName);
+        StudentGoalItem item = findOrCreate(studentId, effectiveName, request.classroomId());
         if (request.pasted() || request.xpDelta() <= 0) {
             return toView(item, false, "รอบนี้ไม่เพิ่มพลังไอเทมเพราะพบการวางข้อความ ลองอธิบายด้วยตนเองเพื่อประกอบร่างต่อนะ");
         }
@@ -166,6 +181,19 @@ public class StudentGoalItemController {
             return user.getDisplayName().trim();
         }
         throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "กรุณาระบุชื่อนักเรียน");
+    }
+
+    private Long resolveEnrolledStudentIdByName(Long classroomId, String studentName) {
+        if (userAccountRepository == null || classroomId == null || studentName == null || studentName.isBlank()) {
+            return null;
+        }
+        List<Long> enrolledIds = classroomStudentRepository.findByClassroomIdOrderByEnrolledAtDesc(classroomId).stream()
+                .map(ClassroomStudent::getStudentId).toList();
+        if (enrolledIds.isEmpty()) return null;
+        return userAccountRepository.findAllById(enrolledIds).stream()
+                .filter(u -> u.getDisplayName() != null && u.getDisplayName().trim().equalsIgnoreCase(studentName))
+                .map(UserAccount::getId)
+                .findFirst().orElse(null);
     }
 
     private java.util.Optional<StudentGoalItem> findExisting(Long studentId, String studentName, Long classroomId) {

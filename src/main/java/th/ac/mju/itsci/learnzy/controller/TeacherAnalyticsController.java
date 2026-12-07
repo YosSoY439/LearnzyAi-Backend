@@ -225,7 +225,7 @@ public class TeacherAnalyticsController {
     public Map<String, Object> getStudentChatTranscript(
             @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authHeader,
             @PathVariable("activityId") Long activityId) {
-        UserAccount caller = authService.requireUser(authHeader, "TEACHER", "ADMIN");
+        UserAccount caller = authService.requireUser(authHeader, "TEACHER");
         StudentActivity activity = activityRepository.findById(activityId)
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "ไม่พบข้อมูลผู้เรียน"));
         Classroom classroom = requireActivityClassroom(caller, activity);

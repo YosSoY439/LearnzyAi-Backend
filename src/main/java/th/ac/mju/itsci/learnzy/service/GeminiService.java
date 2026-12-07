@@ -542,23 +542,29 @@ public class GeminiService {
             }
             for (int continuation = 0; continuation < 2
                     && needsChatContinuation(fullReply.toString(), lastFinishReason); continuation++) {
-                List<Object> continuedContents = new ArrayList<>(contents);
-                continuedContents.add(Map.of("role", "model", "parts", List.of(Map.of("text", fullReply.toString()))));
-                continuedContents.add(Map.of("role", "user", "parts", List.of(Map.of(
-                        "text", CHAT_CONTINUATION_PROMPT))));
-                Map<String, Object> continuationRequest = buildChatRequestBody(systemPrompt, continuedContents, null,
-                        1_500, 0.3);
-                JsonNode continuationRoot = objectMapper.readTree(generateContentWithRetry(
-                        continuationRequest, continuationRequest, tier, false));
-                recordUsage(continuationRoot);
-                String continuationText = extractChatText(continuationRoot);
-                if (continuationText.isBlank())
+                try {
+                    List<Object> continuedContents = new ArrayList<>(contents);
+                    continuedContents.add(Map.of("role", "model", "parts", List.of(Map.of("text", fullReply.toString()))));
+                    continuedContents.add(Map.of("role", "user", "parts", List.of(Map.of(
+                            "text", CHAT_CONTINUATION_PROMPT))));
+                    Map<String, Object> continuationRequest = buildChatRequestBody(systemPrompt, continuedContents, null,
+                            1_500, 0.3);
+                    JsonNode continuationRoot = objectMapper.readTree(generateContentWithRetry(
+                            continuationRequest, continuationRequest, tier, false));
+                    recordUsage(continuationRoot);
+                    String continuationText = extractChatText(continuationRoot);
+                    if (continuationText.isBlank())
+                        break;
+                    String delta = "\n" + continuationText.stripLeading();
+                    fullReply.append(delta);
+                    if (onChunk != null)
+                        onChunk.accept(delta);
+                    lastFinishReason = continuationRoot.path("candidates").path(0).path("finishReason").asText("");
+                } catch (Exception contError) {
+                    System.err.println("Gemini stream continuation failed (" + contError.getClass().getSimpleName()
+                            + ": " + contError.getMessage() + "); finalizing already-streamed reply");
                     break;
-                String delta = "\n" + continuationText.stripLeading();
-                fullReply.append(delta);
-                if (onChunk != null)
-                    onChunk.accept(delta);
-                lastFinishReason = continuationRoot.path("candidates").path(0).path("finishReason").asText("");
+                }
             }
             return new ChatGenerationResult(fullReply.toString(), tier.name(), usedContextCache);
         } catch (Exception streamError) {
