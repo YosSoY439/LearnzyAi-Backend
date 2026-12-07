@@ -123,10 +123,10 @@ public class GuestChatController {
             );
         }
 
-        // 4. คำถามเกี่ยวกับระบบ Learnzy -> ใช้ Gemini โหมดประหยัด (SIMPLE, 300 tokens) หากตั้งค่า API Key ไว้ มิฉะนั้นใช้ฐานความรู้ในตัว
+        // 4. คำถามเกี่ยวกับระบบ Learnzy -> ใช้ Gemini โหมดคุณภาพเต็มที่ (สูงสุด 1,024 tokens) หากตั้งค่า API Key ไว้ มิฉะนั้นใช้ฐานความรู้ในตัว
         if (geminiService.isApiKeyConfigured()) {
             try {
-                String aiReply = geminiService.askShortPrompt(GUEST_SYSTEM_PROMPT, rawMessage, 300);
+                String aiReply = geminiService.askShortPrompt(GUEST_SYSTEM_PROMPT, rawMessage, 1_024);
                 if (aiReply != null && !aiReply.isBlank()) {
                     String trimmed = aiReply.trim();
                     if (trimmed.contains(LOGIN_REQUIRED_TAG)) {

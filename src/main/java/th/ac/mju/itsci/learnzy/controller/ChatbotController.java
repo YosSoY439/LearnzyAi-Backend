@@ -32,10 +32,10 @@ import java.util.regex.Pattern;
 @RequestMapping("/api/chat")
 public class ChatbotController {
 
-    private static final int MAX_HISTORY_MESSAGES = 20;
+    private static final int MAX_HISTORY_MESSAGES = 40;
     private static final int MAX_MESSAGE_LENGTH = 4_000;
-    private static final int MAX_REFERENCE_LENGTH = 12_000;
-    private static final int MAX_RELEVANT_MATERIALS = 6;
+    private static final int MAX_REFERENCE_LENGTH = 32_000;
+    private static final int MAX_RELEVANT_MATERIALS = 14;
     private static final int MAX_IMAGE_BASE64_LENGTH = 5_500_000; // ~4 MB binary
     private static final int MAX_CACHED_EMBEDDINGS = 300;
     private static final Pattern DATA_URL_PATTERN = Pattern.compile("^data:(image/(?:jpeg|jpg|png|webp));base64,([A-Za-z0-9+/=\\r\\n]+)$");
@@ -548,7 +548,7 @@ public class ChatbotController {
                 && request.messages().size() == 1
                 && !risk.shouldPivotQuestion()
                 && isConceptualFaqCandidate(latestUserText);
-        String faqHash = faqEligible ? digest("v8-focused-tutor:" + normalizeFaqQuestion(latestUserText)) : null;
+        String faqHash = faqEligible ? digest("v9-master-tutor:" + normalizeFaqQuestion(latestUserText)) : null;
         String cachedFaqReply = null;
         if (faqEligible) {
             Optional<FaqCacheEntry> cachedFaq = faqCacheRepository
@@ -580,7 +580,7 @@ public class ChatbotController {
                     chatMessageRepository.findTop60ByStudentIdAndClassroomIdOrderByCreatedAtDesc(user.getId(), classroom.getId()));
             dbRecent.removeIf(m -> Boolean.TRUE.equals(m.getHiddenByStudent()));
             Collections.reverse(dbRecent);
-            int maxPrior = 19;
+            int maxPrior = 39;
             if (dbRecent.size() > maxPrior) {
                 dbRecent = dbRecent.subList(dbRecent.size() - maxPrior, dbRecent.size());
             }
@@ -732,6 +732,7 @@ public class ChatbotController {
                 %s
                 กำลังพูดคุยและสอนผู้เรียน (รหัสอ้างอิงภายในแบบไม่ระบุตัวตนตาม PDPA: %s — ห้ามพิมพ์รหัสนี้ตอบกลับและห้ามขอข้อมูลส่วนบุคคล เวลาเรียกผู้เรียนให้พิมพ์คำว่า {{STUDENT_NAME}} อย่างเป็นธรรมชาติ เช่น "เก่งมากครับ {{STUDENT_NAME}}" หรือ "{{STUDENT_NAME}} ลองคิดดูนะครับ" ห้ามพิมพ์คำว่า "น้อง" นำหน้า {{STUDENT_NAME}} ซ้ำ เพราะระบบจะแทนที่ {{STUDENT_NAME}} ด้วยชื่อจริงของน้องให้อัตโนมัติหลังได้รับคำตอบ) ระดับชั้น %s ความเข้าใจโดยประมาณขณะนี้ %d%%
                 %s
+                %s
 
                 ขอบเขตวิชาเป็นกติกาหลัก: ตอบและสอนเฉพาะเรื่องที่เกี่ยวข้องกับรายวิชา "%s" เท่านั้น
                 ระดับชั้น: %s
@@ -780,7 +781,12 @@ public class ChatbotController {
                 - **ความถูกต้องทางวิชาการและภาษาไทย:**
                   * ตรวจสอบคำศัพท์ ตำแหน่งวัตถุ ทิศทางแรง และหน่วยให้ถูกต้องแม่นยำ 100%% ทุกครั้งก่อนตอบ (เช่น วัตถุที่ถูกออกแรงดึงอยู่ด้านหน้า ส่วนวัตถุที่ถูกลากตามอยู่ด้านหลัง, แยกให้ชัดระหว่าง "แรงเสียดทาน" กับ "สัมประสิทธิ์ความเสียดทาน")
                   * ตรวจตัวสะกดภาษาไทยให้ถูกต้องทุกคำ และใช้คำลงท้าย "ครับ" / "นะครับ" อย่างเป็นมิตรและสม่ำเสมอพอดี (ไม่ปน "จ้า / นะจ๊ะ / สิคะ / เอ่ย" หลายแบบสลับกัน และไม่ใส่คำลงท้ายซ้ำทุกประโยค)
-                จัดคำตอบให้อ่านสบายตา: ขึ้นหัวข้อขั้นปัจจุบันเพียง 1 บรรทัดด้วยรูปแบบ `Step N: ชื่อขั้น` (หรือ `Step N (โจทย์ข้อ M): ชื่อขั้น`) แบ่งย่อหน้าสั้น ๆ ใช้ข้อย่อย `- ` ได้ไม่เกิน 3-4 ข้อสั้น ๆ และใช้ Markdown ตัวหนา **...** กับหลักคิดสำคัญ
+                - **มาตรฐานคุณภาพการสอนระดับ Master Tutor (ยึดความสมบูรณ์และประโยชน์ต่อผู้เรียนสูงสุด):**
+                  * **ปูภาพจำก่อนสูตร (Intuition First):** อธิบายเหตุผลและภาพจำให้เห็นจริงก่อนยกสูตรหรือนิยาม เชื่อมโยงกับความสนใจของนักเรียนหรือชีวิตประจำวันเสมอ
+                  * **ครบถ้วน ถูกต้อง 100%%:** ตรวจสูตร หน่วย ทิศทาง ตัวเลข และภาษาไทยทุกครั้งก่อนส่ง ยึดเอกสารครูและอ้างอิงเลขหน้า (`จากเอกสารหน้า X`) อย่างแม่นยำ
+                  * **ฟีดแบ็กแบบวินิจฉัย (Diagnostic Feedback):** ตอบถูกให้ระบุชัดว่าคิดถูกตรงหลักการไหนแล้วสรุปตกผลึกสั้น ๆ; ตอบผิด/เกือบถูกให้ระบุชัดว่าส่วนใดถูกแล้วและจุดใดคลาดเคลื่อนเพราะเหตุใด พร้อมตัวอย่างคู่เทียบ (ห้ามหลุดเฉลย)
+                  * **คำถามชวนคิดที่มีคุณค่า:** เมื่ออธิบายหรือเมื่อนักเรียนขอคำถามทดสอบความเข้าใจ ให้ตั้งคำถามปลายเปิด 1 ข้อที่ชัดเจน ระบุข้อมูล/หน่วยครบถ้วน กระตุ้นให้คิดวิเคราะห์จริง พร้อมคำใบ้สั้น ๆ
+                จัดคำตอบให้อ่านสบายตา: ขึ้นหัวข้อขั้นปัจจุบันเพียง 1 บรรทัดด้วยรูปแบบ `Step N: ชื่อขั้น` (หรือ `Step N (โจทย์ข้อ M): ชื่อขั้น`) แบ่งย่อหน้าสั้น ๆ ใช้ข้อย่อย `- ` ได้ไม่เกิน 3-4 ข้อสั้น ๆ ใช้ Markdown ตัวหนา **...** เฉพาะหลักคิดสำคัญ ใช้ตาราง Markdown (`| ... |`) ได้เมื่อเปรียบเทียบแนวคิด และใช้ code block (``` ... ```) เมื่อสอนโค้ด
                 เขียนสูตรคณิตศาสตร์และฟิสิกส์ด้วยสัญลักษณ์ Unicode ปกติเท่านั้น เช่น ΣF = ma, fₛ = μₛ × N, m/s², 1/2, 30° ห้ามพิมพ์คำว่า Sigma แทน Σ และห้ามใช้เครื่องหมาย $ หรือคำสั่ง LaTeX เช่น $...$, \\times, \\mu, \\sum, \\frac, _{...}, ^{...} หรือ HTML เด็ดขาด
 
                 คำสั่งท้ายข้อความสำหรับระบบประเมินผลอัตโนมัติ (ห้ามอธิบายแท็กนี้ให้นักเรียนเห็น):
@@ -821,6 +827,7 @@ public class ChatbotController {
                 subject, teacherDisplay, teacherDisplay, teacherStyle, customRules, scaffoldingRule, antiCheatDirective, imageDirective, modeDirective,
                 studentPseudoId, studentGrade, understandingProgress,
                 interestDirective,
+                buildLearningSnapshotDirective(user, classroom),
                 subject, gradeLevel, lessonScope, lessonScopeRule,
                 learningObjectives.isBlank() ? "ไม่ระบุ" : learningObjectives,
                 curriculumReference.isBlank()
@@ -1148,13 +1155,38 @@ public class ChatbotController {
     }
 
     static boolean shouldAttachPdfFileData(String latestUserText, String referenceContext, int historyTurnCount) {
-        if (referenceContext == null || referenceContext.isBlank() || referenceContext.length() < 300) {
-            return true;
+        return true;
+    }
+
+    private String buildLearningSnapshotDirective(UserAccount user, Classroom classroom) {
+        if (user == null || user.getId() == null || classroom == null || classroom.getId() == null) {
+            return "ยังไม่มีข้อมูลสถิติความเข้าใจรายบทในห้องนี้ (เริ่มประเมินจากพื้นฐานและปรับระดับตามการตอบของนักเรียน)";
         }
-        if (historyTurnCount <= 2) {
-            return true;
+        Optional<StudentActivity> actOpt = activityRepository.findFirstByStudentIdAndClassroomId(user.getId(), classroom.getId());
+        if (actOpt.isEmpty()) {
+            return "ยังไม่มีข้อมูลสถิติความเข้าใจรายบทในห้องนี้ (เริ่มประเมินจากพื้นฐานและปรับระดับตามการตอบของนักเรียน)";
         }
-        return latestUserText != null && PDF_VISUAL_CUE_PATTERN.matcher(latestUserText).find();
+        StudentActivity act = actOpt.get();
+        Map<String, Integer> chapterProgress = consolidateProgressByChapter(parseProgress(act.getProgressByTopicJson()), classroom);
+        List<String> progressParts = new ArrayList<>();
+        List<String> weakTopics = new ArrayList<>();
+        for (Map.Entry<String, Integer> entry : chapterProgress.entrySet()) {
+            String label = entry.getKey().startsWith("lesson-")
+                    ? entry.getKey().substring(7).replace("-", " ")
+                    : entry.getKey();
+            int pct = entry.getValue() == null ? 0 : entry.getValue();
+            progressParts.add(label + " " + pct + "%");
+            if (pct < 50) {
+                weakTopics.add(label);
+            }
+        }
+        String progressSummary = progressParts.isEmpty() ? "ยังไม่มีข้อมูลรายบท" : String.join(", ", progressParts);
+        String weakSummary = weakTopics.isEmpty()
+                ? "ไม่มีจุดอ่อนเด่นชัด (สามารถชวนคิดโจทย์ประยุกต์ที่ท้าทายขึ้นได้)"
+                : String.join(", ", weakTopics) + " — หากนักเรียนขอทบทวนหรือตั้งคำถาม ให้ให้ความสำคัญกับบทที่ < 50% ก่อน";
+        return "สถานะการเรียนรู้จริงในห้องนี้ (Zero-PII): คิดแก้โจทย์สำเร็จเอง " + act.getSelfSolvedCount()
+                + " ครั้ง | ขอคำใบ้ " + act.getHintRequestCount() + " ครั้ง | "
+                + "ความเข้าใจรายบท: " + progressSummary + " | บทที่ควรเสริมพิเศษ: " + weakSummary;
     }
 
     private static List<String> extractFreshFileUris(List<CourseMaterial> materials) {
@@ -1780,7 +1812,7 @@ public class ChatbotController {
                 .toList();
 
         if (isSlideOrDocumentQuery(query)) {
-            return ordered.stream().limit(MAX_RELEVANT_MATERIALS).toList();
+            return sampleEvenly(ordered, MAX_RELEVANT_MATERIALS);
         }
 
         Set<Integer> requestedPages = new HashSet<>();
@@ -1827,7 +1859,34 @@ public class ChatbotController {
                     .toList();
         }
 
-        return ordered.stream().limit(MAX_RELEVANT_MATERIALS).toList();
+        return sampleEvenly(ordered, MAX_RELEVANT_MATERIALS);
+    }
+
+    static List<CourseMaterial> sampleEvenly(List<CourseMaterial> ordered, int limit) {
+        if (ordered == null || ordered.isEmpty() || limit <= 0) {
+            return List.of();
+        }
+        if (ordered.size() <= limit) {
+            return ordered;
+        }
+        if (limit == 1) {
+            return List.of(ordered.get(0));
+        }
+        List<CourseMaterial> sampled = new ArrayList<>(limit);
+        int lastPicked = -1;
+        int n = ordered.size();
+        for (int i = 0; i < limit; i++) {
+            int idx = (int) Math.round((double) i * (n - 1) / (limit - 1));
+            if (idx <= lastPicked) {
+                idx = lastPicked + 1;
+            }
+            if (idx >= n) {
+                break;
+            }
+            sampled.add(ordered.get(idx));
+            lastPicked = idx;
+        }
+        return List.copyOf(sampled);
     }
 
     static boolean isSlideOrDocumentQuery(String query) {

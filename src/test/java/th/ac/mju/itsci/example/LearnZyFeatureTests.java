@@ -1540,9 +1540,9 @@ class LearnZyFeatureTests {
                 assertEquals("มาดูทีละขั้นกันครับ", truncatedReply);
                 assertFalse(truncatedReply.contains("LEARNZY_META"));
 
-                // 3. Smart PDF attachment gating
+                // 3. Quality-first always-attach PDF fileData grounding
                 String richContext = "บทเรียนเรื่องกฎของนิวตันและแรงเสียดทาน ".repeat(12);
-                assertEquals(Boolean.FALSE, ReflectionTestUtils.invokeMethod(
+                assertEquals(Boolean.TRUE, ReflectionTestUtils.invokeMethod(
                                 ChatbotController.class, "shouldAttachPdfFileData",
                                 "ข้อนี้แทนค่า F = ma ยังไงต่อครับ", richContext, 4));
                 assertEquals(Boolean.TRUE, ReflectionTestUtils.invokeMethod(
@@ -1650,6 +1650,23 @@ class LearnZyFeatureTests {
                 assertEquals(Boolean.FALSE, ReflectionTestUtils.invokeMethod(
                                 ChatbotController.class, "isSlideOrDocumentQuery",
                                 "อธิบายเรื่อง Third Conditional ในสไลด์หน่อย"));
+
+                // 5. sampleEvenly: spreads coverage evenly across start, middle, and last pages without duplicates
+                List<CourseMaterial> twentyPages = new java.util.ArrayList<>();
+                for (int p = 1; p <= 20; p++) {
+                        CourseMaterial cm = new CourseMaterial();
+                        cm.setFileName("doc.pdf");
+                        cm.setPageNumber(p);
+                        twentyPages.add(cm);
+                }
+                @SuppressWarnings("unchecked")
+                List<CourseMaterial> sampled = (List<CourseMaterial>) ReflectionTestUtils.invokeMethod(
+                                ChatbotController.class, "sampleEvenly", twentyPages, 5);
+                assertNotNull(sampled);
+                assertEquals(5, sampled.size());
+                assertEquals(1, sampled.get(0).getPageNumber());
+                assertEquals(20, sampled.get(4).getPageNumber());
+                assertEquals(5, sampled.stream().map(CourseMaterial::getPageNumber).distinct().count());
         }
 
         @Test

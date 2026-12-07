@@ -269,7 +269,7 @@ public class GeminiService {
                 "contents", contents,
                 "generationConfig", Map.of(
                         "temperature", 0.1,
-                        "maxOutputTokens", 4_096));
+                        "maxOutputTokens", 8_192));
         try {
             String rawResponse = restClient.post()
                     .uri(apiUrl)
@@ -283,7 +283,39 @@ public class GeminiService {
             }
             JsonNode root = objectMapper.readTree(rawResponse);
             recordUsage(root);
-            return extractChatText(root).trim();
+            StringBuilder transcribed = new StringBuilder(extractChatText(root));
+            String finishReason = root.path("candidates").path(0).path("finishReason").asText("");
+            for (int cont = 0; cont < 2 && "MAX_TOKENS".equals(finishReason); cont++) {
+                List<Object> continued = new ArrayList<>();
+                continued.add(contents.get(0));
+                continued.add(Map.of("role", "model", "parts", List.of(Map.of("text", transcribed.toString()))));
+                continued.add(Map.of("role", "user", "parts", List.of(Map.of(
+                        "text", "Continue transcribing the remaining PDF pages immediately from where you stopped. Do not repeat earlier pages."))));
+                Map<String, Object> contBody = Map.of(
+                        "contents", continued,
+                        "generationConfig", Map.of(
+                                "temperature", 0.1,
+                                "maxOutputTokens", 8_192));
+                String rawCont = restClient.post()
+                        .uri(apiUrl)
+                        .header("x-goog-api-key", apiKey)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .body(contBody)
+                        .retrieve()
+                        .body(String.class);
+                if (rawCont == null || rawCont.isBlank()) {
+                    break;
+                }
+                JsonNode contRoot = objectMapper.readTree(rawCont);
+                recordUsage(contRoot);
+                String extra = extractChatText(contRoot);
+                if (extra.isBlank()) {
+                    break;
+                }
+                transcribed.append("\n").append(extra.stripLeading());
+                finishReason = contRoot.path("candidates").path(0).path("finishReason").asText("");
+            }
+            return transcribed.toString().trim();
         } catch (Exception e) {
             System.err.println("Warning: OCR จาก Gemini ไม่สำเร็จ (" + label + ") -> " + e.getMessage());
             return "";
@@ -303,9 +335,9 @@ public class GeminiService {
         String cachedContentName = preferFallbackFirst ? null : tryResolveContextCache(preferredUrl, systemPrompt);
         boolean usedContextCache = cachedContentName != null;
 
-        Map<String, Object> inlineRequestBody = buildChatRequestBody(systemPrompt, contents, null, 8_192, 0.25);
+        Map<String, Object> inlineRequestBody = buildChatRequestBody(systemPrompt, contents, null, 8_192, 0.35);
         Map<String, Object> primaryRequestBody = usedContextCache
-                ? buildChatRequestBody(systemPrompt, contents, cachedContentName, 8_192, 0.25)
+                ? buildChatRequestBody(systemPrompt, contents, cachedContentName, 8_192, 0.35)
                 : inlineRequestBody;
 
         try {
@@ -326,7 +358,7 @@ public class GeminiService {
                             + "); retrying with extracted text context only");
                     List<Object> textOnlyContents = stripFileDataParts(contents);
                     Map<String, Object> textOnlyBody = buildChatRequestBody(
-                            systemPrompt, textOnlyContents, null, 8_192, 0.25);
+                            systemPrompt, textOnlyContents, null, 8_192, 0.35);
                     usedContextCache = false;
                     rawResponse = generateContentWithRetry(
                             textOnlyBody, textOnlyBody, tier, preferFallbackFirst);
@@ -395,7 +427,7 @@ public class GeminiService {
     public String askShortPrompt(String systemPrompt, String userPrompt, int maxOutputTokens) {
         requireApiKey();
         recordTierCount(RoutingTier.SIMPLE);
-        int cappedTokens = Math.max(64, Math.min(512, maxOutputTokens));
+        int cappedTokens = Math.max(64, Math.min(2_048, maxOutputTokens));
         List<Object> contents = List.of(Map.of("role", "user", "parts", List.of(Map.of("text", userPrompt))));
         Map<String, Object> requestBody = buildChatRequestBody(systemPrompt, contents, null, cappedTokens, 0.3);
         try {
@@ -415,7 +447,7 @@ public class GeminiService {
         recordTierCount(RoutingTier.COMPLEX);
         List<Object> contents = new ArrayList<>();
         contents.add(Map.of("role", "user", "parts", List.of(Map.of("text", userPrompt))));
-        Map<String, Object> requestBody = buildChatRequestBody(systemPrompt, contents, null, 6_000, 0.35);
+        Map<String, Object> requestBody = buildChatRequestBody(systemPrompt, contents, null, 8_192, 0.35);
         try {
             String rawResponse = generateContentWithRetry(requestBody, RoutingTier.COMPLEX);
             JsonNode root = objectMapper.readTree(rawResponse);
@@ -433,7 +465,7 @@ public class GeminiService {
                 continued.add(Map.of("role", "user", "parts", List.of(Map.of(
                         "text",
                         "คำตอบก่อนหน้าตัดกลางคัน ให้เขียนต่อจากตำแหน่งที่ค้างทันทีจนครบทุกข้อ ห้ามเริ่มซ้ำตั้งแต่ต้น"))));
-                Map<String, Object> contBody = buildChatRequestBody(systemPrompt, continued, null, 4_000, 0.35);
+                Map<String, Object> contBody = buildChatRequestBody(systemPrompt, continued, null, 6_000, 0.35);
                 JsonNode contRoot = objectMapper.readTree(generateContentWithRetry(contBody, RoutingTier.COMPLEX));
                 recordUsage(contRoot);
                 String extra = extractChatText(contRoot);
@@ -467,7 +499,7 @@ public class GeminiService {
 
         String cachedContentName = tryResolveContextCache(targetUrl, systemPrompt);
         boolean usedContextCache = cachedContentName != null;
-        Map<String, Object> requestBody = buildChatRequestBody(systemPrompt, contents, cachedContentName, 8_192, 0.25);
+        Map<String, Object> requestBody = buildChatRequestBody(systemPrompt, contents, cachedContentName, 8_192, 0.35);
 
         boolean emittedAnyChunk = false;
         try {
@@ -476,7 +508,7 @@ public class GeminiService {
                     .uri(URI.create(streamUrl))
                     .header("Content-Type", "application/json")
                     .header("x-goog-api-key", apiKey)
-                    .timeout(Duration.ofSeconds(25))
+                    .timeout(Duration.ofSeconds(45))
                     .POST(HttpRequest.BodyPublishers.ofString(jsonBody, StandardCharsets.UTF_8))
                     .build();
 
@@ -705,11 +737,9 @@ public class GeminiService {
         }
     }
 
-    private String resolveUrlForTier(RoutingTier tier) {
-        if (tier == RoutingTier.SIMPLE && fallbackUrl != null && !fallbackUrl.isBlank()) {
-            return fallbackUrl;
-        }
-        if (tier == RoutingTier.COMPLEX && complexUrl != null && !complexUrl.isBlank()) {
+    // ใช้โมเดลหลักที่เก่งที่สุดสำหรับทุกคำถามนักเรียน (เก็บ fallbackUrl ไว้เฉพาะกรณี error/timeout)
+    String resolveUrlForTier(RoutingTier tier) {
+        if (complexUrl != null && !complexUrl.isBlank()) {
             return complexUrl;
         }
         return apiUrl;
@@ -853,6 +883,15 @@ public class GeminiService {
         }
 
         String visible = stripMetaTailForContinuation(rawReply);
+        if (lastTagIdx < 0) {
+            if (finishReason != null && !finishReason.isBlank()
+                    && !"STOP".equals(finishReason) && !"MAX_TOKENS".equals(finishReason)) {
+                return true;
+            }
+            if (hasUnclosedBold(visible) || hasDanglingTrailingLine(visible)) {
+                return true;
+            }
+        }
         if (!hasValidQuickQuiz) {
             String cleanQuery = latestUserText == null ? "" : latestUserText.trim().toLowerCase();
             if (visible.length() < 20 && !isSimplePrompt(cleanQuery)) {
@@ -866,6 +905,39 @@ public class GeminiService {
                     && visible.length() < 40) {
                 return true;
             }
+        }
+        return false;
+    }
+
+    private static boolean hasUnclosedBold(String text) {
+        if (text == null || text.isEmpty()) {
+            return false;
+        }
+        String withoutCode = text.replaceAll("(?s)```[\\s\\S]*?```", "")
+                .replaceAll("`[^`\\n]+`", "");
+        int count = 0;
+        int idx = 0;
+        while ((idx = withoutCode.indexOf("**", idx)) >= 0) {
+            count++;
+            idx += 2;
+        }
+        return (count % 2) != 0;
+    }
+
+    private static boolean hasDanglingTrailingLine(String visible) {
+        if (visible == null || visible.isBlank()) {
+            return false;
+        }
+        String[] lines = visible.split("\\R");
+        for (int i = lines.length - 1; i >= 0; i--) {
+            String lastLine = lines[i].trim();
+            if (lastLine.isEmpty()) {
+                continue;
+            }
+            if (lastLine.matches("(?i)^(?:\\*\\*)?(?:Step|ขั้นที่)\\s+\\d+(?:\\s*\\([^)]*\\))?\\s*[:.]?(?:\\*\\*)?$")) {
+                return true;
+            }
+            return lastLine.matches("^(?:[-*•]|\\d+[.)])$");
         }
         return false;
     }

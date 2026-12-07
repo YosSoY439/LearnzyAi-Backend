@@ -327,6 +327,128 @@ class GeminiServiceRetryTest {
         assertEquals("\n", service.extractChatText(newlineRoot));
     }
 
+    @Test
+    void resolveUrlForTierUsesPrimaryBestModelForAllTiersAndFailoverOnError() {
+        GeminiService service = createService(restClientFor(uri -> jsonOkResponse(VALID_GEMINI_JSON)),
+                restClientFor(uri -> jsonOkResponse(VALID_GEMINI_JSON)), mock(HttpClient.class));
+        ReflectionTestUtils.setField(service, "complexUrl",
+                "https://generativelanguage.googleapis.com/v1beta/models/gemini-best:generateContent");
+
+        String bestUrl = "https://generativelanguage.googleapis.com/v1beta/models/gemini-best:generateContent";
+        assertEquals(bestUrl, service.resolveUrlForTier(GeminiService.RoutingTier.SIMPLE));
+        assertEquals(bestUrl, service.resolveUrlForTier(GeminiService.RoutingTier.STANDARD));
+        assertEquals(bestUrl, service.resolveUrlForTier(GeminiService.RoutingTier.COMPLEX));
+
+        // Ensure error failover still switches to fallbackUrl
+        List<String> calledUrls = new ArrayList<>();
+        RestClient failoverClient = restClientFor(uri -> {
+            calledUrls.add(uri.toString());
+            if (uri.toString().equals(bestUrl)) {
+                return headerTimeoutResponse();
+            }
+            return jsonOkResponse(VALID_GEMINI_JSON);
+        });
+        GeminiService failoverService = createService(failoverClient, failoverClient, mock(HttpClient.class));
+        ReflectionTestUtils.setField(failoverService, "complexUrl", bestUrl);
+
+        GeminiService.ChatGenerationResult result = failoverService.askChatbotRouted(
+                "คุณคือผู้ช่วยสอน",
+                List.of(Map.of("role", "user", "parts", List.of(Map.of("text", "สวัสดีครับ")))),
+                "สวัสดีครับ");
+        assertEquals("คำตอบจากโมเดลสำรองเรียบร้อยครับ", result.reply());
+        assertEquals(List.of(bestUrl, FALLBACK_URL), calledUrls);
+    }
+
+    @Test
+    void needsIncompleteReplyRecoveryCatchesUnclosedBoldDanglingStepAndAbnormalFinishReason() {
+        GeminiService service = new GeminiService(new ObjectMapper());
+
+        assertTrue(service.needsIncompleteReplyRecovery(
+                "คำอธิบายที่หยุดกลางคันแบบผิดปกติ", "OTHER", "อธิบายเรื่องแรง"));
+        assertTrue(service.needsIncompleteReplyRecovery(
+                "Step 1: กฎของนิวตันกล่าวว่า **ความเร่งแปรผันตรง", "STOP", "อธิบายเรื่องแรง"));
+        assertTrue(service.needsIncompleteReplyRecovery(
+                "มาดูกันนะครับ\nStep 2:", "STOP", "อธิบายเรื่องแรง"));
+        assertTrue(!service.needsIncompleteReplyRecovery(
+                "คำตอบจากโมเดลสำรองเรียบร้อยครับ", "STOP", "อธิบายกฎของนิวตันข้อที่ 3 ให้หน่อย"));
+        assertTrue(!service.needsIncompleteReplyRecovery(
+                "Step 1: กฎข้อที่ 1\nวัตถุจะรักษาสภาพการเคลื่อนที่เดิมจนกว่าจะมี **แรงลัพธ์** มากระทำครับ",
+                "STOP", "อธิบายกฎของนิวตันข้อที่ 1"));
+    }
+
+    @Test
+    void extractScannedPdfTextContinuesAcrossMaxTokensToCollectAllPages() {
+        List<String> requestBodies = new ArrayList<>();
+        AtomicInteger callCount = new AtomicInteger();
+        ClientHttpRequestFactory factory = (uri, httpMethod) -> new ClientHttpRequest() {
+            private final HttpHeaders headers = new HttpHeaders();
+            private final Map<String, Object> attributes = new HashMap<>();
+            private final ByteArrayOutputStream body = new ByteArrayOutputStream();
+
+            @Override
+            public HttpMethod getMethod() {
+                return httpMethod;
+            }
+
+            @Override
+            public URI getURI() {
+                return uri;
+            }
+
+            @Override
+            public Map<String, Object> getAttributes() {
+                return attributes;
+            }
+
+            @Override
+            public HttpHeaders getHeaders() {
+                return headers;
+            }
+
+            @Override
+            public OutputStream getBody() {
+                return body;
+            }
+
+            @Override
+            public ClientHttpResponse execute() {
+                requestBodies.add(body.toString(StandardCharsets.UTF_8));
+                int idx = callCount.getAndIncrement();
+                if (idx == 0) {
+                    return jsonOkResponse("""
+                            {
+                              "candidates": [
+                                {
+                                  "content": { "parts": [ { "text": "[PAGE 1]\\nเนื้อหาหน้าแรก" } ] },
+                                  "finishReason": "MAX_TOKENS"
+                                }
+                              ]
+                            }
+                            """);
+                }
+                return jsonOkResponse("""
+                        {
+                          "candidates": [
+                            {
+                              "content": { "parts": [ { "text": "[PAGE 2]\\nเนื้อหาหน้าที่สองครบถ้วน" } ] },
+                              "finishReason": "STOP"
+                            }
+                          ]
+                        }
+                        """);
+            }
+        };
+        RestClient mockClient = RestClient.builder().requestFactory(factory).build();
+        GeminiService service = createService(mockClient, mockClient, mock(HttpClient.class));
+
+        String ocr = service.extractScannedPdfText(
+                "https://generativelanguage.googleapis.com/v1beta/files/scan-1", "scan.pdf");
+        assertEquals(2, callCount.get());
+        assertTrue(ocr.contains("[PAGE 1]"));
+        assertTrue(ocr.contains("[PAGE 2]"));
+        assertTrue(requestBodies.get(0).contains("8192"));
+    }
+
     private GeminiService createService(RestClient restClient, RestClient cacheClient, HttpClient streamingClient) {
         GeminiService service = new GeminiService(new ObjectMapper(), restClient, cacheClient, streamingClient);
         ReflectionTestUtils.setField(service, "apiKey", "test-api-key");
