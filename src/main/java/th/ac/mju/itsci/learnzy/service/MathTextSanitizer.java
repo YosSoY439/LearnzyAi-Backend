@@ -45,6 +45,8 @@ public final class MathTextSanitizer {
         LATEX_SYMBOLS.put("\\phi", "φ");
         LATEX_SYMBOLS.put("\\pi", "π");
         LATEX_SYMBOLS.put("\\infty", "∞");
+        LATEX_SYMBOLS.put("\\int", "∫");
+        LATEX_SYMBOLS.put("\\angle", "∠");
         LATEX_SYMBOLS.put("\\circ", "°");
         LATEX_SYMBOLS.put("\\times", "×");
         LATEX_SYMBOLS.put("\\cdot", "·");
@@ -69,21 +71,23 @@ public final class MathTextSanitizer {
 
     private static final Pattern CODE_SPAN_PATTERN = Pattern.compile("(```[\\s\\S]*?```|`[^`\\n]+`)");
     private static final Pattern BLOCK_DOLLAR_PATTERN = Pattern.compile("\\$\\$([^$]+)\\$\\$");
-    private static final Pattern INLINE_DOLLAR_PATTERN = Pattern.compile("\\$(?!\\s*\\d+(?:[.,]\\d+)?(?:\\s|$))([^$\\n]+)\\$");
+    private static final Pattern INLINE_DOLLAR_PATTERN = Pattern.compile("\\$(?!\\s*\\d+(?:[.,]\\d+)?(?:[\\s,.;:!?)]|บาท|$))([^$\\n]+)\\$");
     private static final Pattern LATEX_DELIM_PATTERN = Pattern.compile("\\\\[()\\[\\]]");
     private static final Pattern LATEX_SIZING_PATTERN = Pattern.compile("\\\\(?:left|right|big|Big|quad|qquad)(?![A-Za-z])");
     private static final Pattern TEXT_CMD_PATTERN = Pattern.compile("\\\\(?:text|mathrm|mathbf|mathit|operatorname)\\s*\\{([^{}]*)\\}");
+    private static final Pattern VEC_CMD_PATTERN = Pattern.compile("\\\\vec\\s*\\{?([A-Za-z])\\}?");
+    private static final Pattern SQRT_NTH_PATTERN = Pattern.compile("\\\\sqrt\\s*\\[([^\\]]+)\\]\\s*\\{([^{}]+)\\}");
     private static final Pattern SQRT_BRACE_PATTERN = Pattern.compile("\\\\sqrt\\s*\\{([^{}]+)\\}");
     private static final Pattern SQRT_BARE_PATTERN = Pattern.compile("\\\\sqrt\\s*");
     private static final Pattern FRAC_PATTERN = Pattern.compile("\\\\(?:d|t)?frac\\s*\\{([^{}]+)\\}\\s*\\{([^{}]+)\\}");
     private static final Pattern FUNC_CMD_PATTERN = Pattern.compile("\\\\(sin|cos|tan|cot|sec|csc|log|ln)\\b");
     private static final Pattern DEGREE_SUP_PATTERN = Pattern.compile("\\^\\s*°");
-    private static final Pattern SUB_BRACE_PATTERN = Pattern.compile("(?<![A-Za-z0-9_])([A-Za-zμΣΔθ])\\s*_\\{([^{}]+)\\}");
-    private static final Pattern SUB_SINGLE_PATTERN = Pattern.compile("(?<![A-Za-z0-9_])([A-Za-zμΣΔθ])_([0-9a-zA-Z])(?![A-Za-z0-9_])");
+    private static final Pattern SUB_BRACE_PATTERN = Pattern.compile("(?<![A-Za-z0-9_])([A-Za-zμΣΔθωλραβτφσε])\\s*_\\{([^{}]+)\\}");
+    private static final Pattern SUB_SINGLE_PATTERN = Pattern.compile("(?<![A-Za-z0-9_])([A-Za-zμΣΔθωλραβτφσε])_([0-9a-zA-Z])(?![A-Za-z0-9_])");
     private static final Pattern SUP_BRACE_PATTERN = Pattern.compile("\\^\\{([^{}]+)\\}");
     private static final Pattern SUP_MULTI_PATTERN = Pattern.compile("\\^(-?[0-9]+|n)(?![A-Za-z0-9])");
     private static final Pattern SIGMA_F_PATTERN = Pattern.compile("\\bSigma\\s*F\\b");
-    private static final Pattern SIGMA_VAR_PATTERN = Pattern.compile("\\bSigma\\s+(?=[A-Za-z])");
+    private static final Pattern SIGMA_VAR_PATTERN = Pattern.compile("\\bSigma\\s+(?=[A-Za-zτΔθ](?![A-Za-z]))");
     private static final Pattern DELTA_VAR_PATTERN = Pattern.compile("\\bDelta\\s*([tvxpsEVTP])\\b");
     private static final Pattern MU_S_PATTERN = Pattern.compile("\\bmu_?s\\b");
     private static final Pattern MU_K_PATTERN = Pattern.compile("\\bmu_?k\\b");
@@ -127,10 +131,12 @@ public final class MathTextSanitizer {
         out = LATEX_DELIM_PATTERN.matcher(out).replaceAll("");
         out = LATEX_SIZING_PATTERN.matcher(out).replaceAll("");
         out = TEXT_CMD_PATTERN.matcher(out).replaceAll("$1");
+        out = VEC_CMD_PATTERN.matcher(out).replaceAll("$1\u20D7");
 
         // Run sqrt before frac (up to 3 passes) so nested forms like \frac{\sqrt{2}}{2} convert cleanly.
         for (int pass = 0; pass < 3; pass++) {
-            String next = SQRT_BRACE_PATTERN.matcher(out).replaceAll("√($1)");
+            String next = replaceNthRoots(out);
+            next = SQRT_BRACE_PATTERN.matcher(next).replaceAll("√($1)");
             next = replaceFractions(next);
             if (next.equals(out)) break;
             out = next;
@@ -156,24 +162,63 @@ public final class MathTextSanitizer {
         return out;
     }
 
+    private static String replaceNthRoots(String text) {
+        Matcher m = SQRT_NTH_PATTERN.matcher(text);
+        StringBuilder sb = new StringBuilder();
+        while (m.find()) {
+            String degree = toSuperscript(m.group(1).trim());
+            String inner = m.group(2).trim();
+            m.appendReplacement(sb, Matcher.quoteReplacement(degree + "√(" + inner + ")"));
+        }
+        m.appendTail(sb);
+        return sb.toString();
+    }
+
     private static String replaceFractions(String text) {
         Matcher m = FRAC_PATTERN.matcher(text);
         StringBuilder sb = new StringBuilder();
         while (m.find()) {
             String num = m.group(1).trim();
             String den = m.group(2).trim();
-            String fmtNum = needsParens(num) ? "(" + num + ")" : num;
-            String fmtDen = needsParens(den) ? "(" + den + ")" : den;
+            String fmtNum = needsParens(num, false) ? "(" + num + ")" : num;
+            String fmtDen = needsParens(den, true) ? "(" + den + ")" : den;
             m.appendReplacement(sb, Matcher.quoteReplacement(fmtNum + "/" + fmtDen));
         }
         m.appendTail(sb);
         return sb.toString();
     }
 
-    private static boolean needsParens(String expr) {
+    private static boolean isSingleBalancedOuterParens(String expr) {
+        if (expr.length() < 2 || expr.charAt(0) != '(' || expr.charAt(expr.length() - 1) != ')') {
+            return false;
+        }
+        int depth = 0;
+        for (int i = 0; i < expr.length(); i++) {
+            char ch = expr.charAt(i);
+            if (ch == '(') {
+                depth++;
+            } else if (ch == ')') {
+                depth--;
+                if (depth == 0 && i < expr.length() - 1) {
+                    return false;
+                }
+                if (depth < 0) {
+                    return false;
+                }
+            }
+        }
+        return depth == 0;
+    }
+
+    private static boolean needsParens(String expr, boolean isDenominator) {
         if (expr.length() <= 1) return false;
-        if (expr.startsWith("(") && expr.endsWith(")")) return false;
-        return expr.contains("+") || expr.contains("-") || expr.contains(" ");
+        if (isSingleBalancedOuterParens(expr)) return false;
+        if (expr.contains("+") || expr.contains("-") || expr.contains("−")
+                || expr.contains("*") || expr.contains("×") || expr.contains("·")
+                || expr.contains("/") || expr.contains("÷") || expr.contains(" ")) {
+            return true;
+        }
+        return isDenominator && (expr.contains(")(") || expr.matches("^\\d+[A-Za-zπμθωλρ].*$"));
     }
 
     private static String replaceGroup(String text, Pattern pattern, boolean hasBaseGroup, boolean isSubscript) {
@@ -200,7 +245,7 @@ public final class MathTextSanitizer {
             } else if (ch == ',' || ch == ' ') {
                 sb.append(ch);
             } else {
-                return "(" + trimmed + ")";
+                return "_" + trimmed;
             }
         }
         return sb.toString();

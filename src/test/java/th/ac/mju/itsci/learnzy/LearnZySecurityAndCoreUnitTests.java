@@ -156,6 +156,14 @@ class LearnZySecurityAndCoreUnitTests {
         assertEquals("2¹⁰", MathTextSanitizer.sanitize("2^10"));
         assertEquals("x⁻²", MathTextSanitizer.sanitize("x^-2"));
         assertEquals("μₛ = 0.4", MathTextSanitizer.sanitize("mu_s = 0.4"));
+        assertEquals("1/(2x)", MathTextSanitizer.sanitize("\\frac{1}{2x}"));
+        assertEquals("((a+b)+(c+d))/((x+1)(y+1))",
+                MathTextSanitizer.sanitize("\\frac{(a+b)+(c+d)}{(x+1)(y+1)}"));
+        assertEquals("ราคา $50.50, ลดเหลือ $40.00 และค่าส่ง $100บาท",
+                MathTextSanitizer.sanitize("ราคา $50.50, ลดเหลือ $40.00 และค่าส่ง $100บาท"));
+        assertEquals("ใช้ Sigma notation และ ΣF = ma",
+                MathTextSanitizer.sanitize("ใช้ Sigma notation และ Sigma F = ma"));
+        assertEquals("fₘₐₓ, F_drag และ ω₀", MathTextSanitizer.sanitize("f_{max}, F_{drag} และ ω_0"));
     }
 
     // --- 3. MaterialIngestionService ---
@@ -278,6 +286,28 @@ class LearnZySecurityAndCoreUnitTests {
         BehaviorRiskService.RiskAssessment withPeer = riskService.evaluateWithPeerPatterns(base, copied, List.of(copied));
         assertTrue(withPeer.riskScore() >= 72, "Copied long peer answer starting with 'ตอบ' must be flagged");
         assertTrue(withPeer.shouldPivotQuestion());
+
+        // Valid physics phrasing & repeating decimals must NOT be false-flagged as keyboard walk/spam
+        assertFalse(riskService.isEffortlessSpam("สปริงถูกหดตัวเป็นระยะ 0.333333 เมตร", List.of()));
+        BehaviorRiskService.RiskAssessment cleanPhysics = riskService.evaluateTurn(
+                "สปริงถูกหดตัวเป็นระยะ 0.333333 เมตร แล้วคืนรูปครับ", false, 20, 20, 0, 20);
+        assertEquals(0, cleanPhysics.riskScore());
+
+        // Zero-width-character obfuscation on shortcut request must still be caught
+        BehaviorRiskService.RiskAssessment obfuscated = riskService.evaluateTurn(
+                "ขอ\u200Bเฉลย\u200Bหน่อยครับ", false, 5, 5, 0, 5);
+        assertTrue(obfuscated.shouldPivotQuestion());
+
+        // Trojan-horse submission (teacher problem quoted + substantial AI answer pasted) must NOT get global exemption
+        String teacherProblem = "จงคำนวณหาแรงเสียดทานสถิตสูงสุดของวัตถุมวล 10 กิโลกรัมบนพื้นฝืดที่มีสัมประสิทธิ์ความเสียดทาน 0.4";
+        String trojanHorse = teacherProblem + "\nกล่าวโดยสรุป ดังนั้นคำตอบที่ถูกต้องคือแรงเสียดทานสถิตสูงสุดมีค่าเท่ากับสี่สิบนิวตันโดยคำนวณจากสูตร";
+        BehaviorRiskService.RiskAssessment trojanEval = riskService.evaluateTurn(
+                new BehaviorRiskService.TurnTelemetry(
+                        trojanHorse, true, 90, 2, 3, 0, 0, 0, 2,
+                        List.of(teacherProblem), List.of()));
+        assertFalse(trojanEval.matchedTeacherMaterial());
+        assertTrue(trojanEval.riskScore() >= 40);
+        assertTrue(trojanEval.shouldPivotQuestion());
     }
 
     // --- 6. ChatbotController ---

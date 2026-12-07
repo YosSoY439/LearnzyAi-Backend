@@ -1,5 +1,6 @@
 package th.ac.mju.itsci.learnzy.service;
 
+import jakarta.annotation.PreDestroy;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpHeaders;
@@ -39,7 +40,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import java.util.regex.Matcher;
@@ -71,6 +76,16 @@ public class GeminiService {
     private final ConcurrentHashMap<String, CachedEmbedding> embeddingCache = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, CachedContext> contextCache = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, Long> contextCacheFailureUntil = new ConcurrentHashMap<>();
+    private final ScheduledExecutorService streamWatchdog = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread t = new Thread(r, "gemini-stream-watchdog");
+        t.setDaemon(true);
+        return t;
+    });
+
+    @PreDestroy
+    void shutdownStreamWatchdog() {
+        streamWatchdog.shutdownNow();
+    }
 
     private final AtomicLong simpleRoutedCount = new AtomicLong();
     private final AtomicLong standardRoutedCount = new AtomicLong();
@@ -545,29 +560,38 @@ public class GeminiService {
             try (InputStream bodyStream = response.body();
                  BufferedReader reader = new BufferedReader(
                          new InputStreamReader(bodyStream, StandardCharsets.UTF_8))) {
-                String line;
-                while ((line = reader.readLine()) != null) {
-                    if (System.currentTimeMillis() > streamDeadline) {
-                        throw new HttpTimeoutException("Gemini stream exceeded 90s deadline");
+                ScheduledFuture<?> deadlineGuard = streamWatchdog.schedule(() -> {
+                    try {
+                        bodyStream.close();
+                    } catch (IOException ignored) { }
+                }, 90_000L, TimeUnit.MILLISECONDS);
+                try {
+                    String line;
+                    while ((line = reader.readLine()) != null) {
+                        if (System.currentTimeMillis() > streamDeadline) {
+                            throw new HttpTimeoutException("Gemini stream exceeded 90s deadline");
+                        }
+                        if (!line.startsWith("data:"))
+                            continue;
+                        String payload = line.substring(5).trim();
+                        if (payload.isEmpty() || "[DONE]".equals(payload))
+                            continue;
+                        JsonNode chunkRoot = objectMapper.readTree(payload);
+                        if (chunkRoot.has("usageMetadata"))
+                            lastUsageRoot = chunkRoot;
+                        String chunkFinish = chunkRoot.path("candidates").path(0).path("finishReason").asText("");
+                        if (!chunkFinish.isBlank())
+                            lastFinishReason = chunkFinish;
+                        String chunkText = extractChatText(chunkRoot);
+                        if (!chunkText.isEmpty()) {
+                            fullReply.append(chunkText);
+                            emittedAnyChunk = true;
+                            if (onChunk != null)
+                                onChunk.accept(chunkText);
+                        }
                     }
-                    if (!line.startsWith("data:"))
-                        continue;
-                    String payload = line.substring(5).trim();
-                    if (payload.isEmpty() || "[DONE]".equals(payload))
-                        continue;
-                    JsonNode chunkRoot = objectMapper.readTree(payload);
-                    if (chunkRoot.has("usageMetadata"))
-                        lastUsageRoot = chunkRoot;
-                    String chunkFinish = chunkRoot.path("candidates").path(0).path("finishReason").asText("");
-                    if (!chunkFinish.isBlank())
-                        lastFinishReason = chunkFinish;
-                    String chunkText = extractChatText(chunkRoot);
-                    if (!chunkText.isEmpty()) {
-                        fullReply.append(chunkText);
-                        emittedAnyChunk = true;
-                        if (onChunk != null)
-                            onChunk.accept(chunkText);
-                    }
+                } finally {
+                    deadlineGuard.cancel(false);
                 }
             }
             if (lastUsageRoot != null)
@@ -838,13 +862,23 @@ public class GeminiService {
                 }
                 String value = part.path("text").asText("");
                 if (!value.isEmpty()) {
-                    if (!text.isEmpty() && text.charAt(text.length() - 1) != '\n' && value.charAt(0) != '\n')
+                    if (!text.isEmpty() && text.charAt(text.length() - 1) != '\n' && value.charAt(0) != '\n'
+                            && looksLikeBlockBoundary(text, value)) {
                         text.append("\n");
+                    }
                     text.append(value);
                 }
             }
         }
         return text.toString();
+    }
+
+    private static boolean looksLikeBlockBoundary(StringBuilder existing, String incoming) {
+        char last = existing.charAt(existing.length() - 1);
+        char first = incoming.charAt(0);
+        boolean endOfSentenceOrBlock = last == '.' || last == '?' || last == '!' || last == ']' || last == ')';
+        boolean startsBlockMarker = first == '#' || first == '-' || first == '*' || first == '[' || Character.isDigit(first);
+        return endOfSentenceOrBlock || startsBlockMarker;
     }
 
     private static final String CHAT_CONTINUATION_PROMPT =
@@ -991,7 +1025,7 @@ public class GeminiService {
         }
         try {
             String currentRaw = fullReply.toString();
-            boolean hadMetaTag = currentRaw.contains("[LEARNZY_META:");
+            boolean hadMetaTag = currentRaw.contains("[LEARNZY_META:") || findTrailingPartialMetaPrefixStart(currentRaw) >= 0;
             String cleanPrefix = stripMetaTailForContinuation(currentRaw);
             List<Object> recoveryContents = new ArrayList<>(stripFileDataParts(contents));
             recoveryContents.add(Map.of("role", "model", "parts",

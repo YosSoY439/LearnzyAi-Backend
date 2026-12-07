@@ -246,7 +246,11 @@ public class TeacherAnalyticsController {
         List<Map<String, Object>> view = messages.stream().map(m -> Map.<String, Object>of(
                 "id", m.getId(),
                 "role", m.getRole(),
-                "content", "assistant".equals(m.getRole()) ? MathTextSanitizer.sanitize(m.getContent()) : m.getContent(),
+                "content", "assistant".equals(m.getRole())
+                        ? ChatbotController.personalizeReply(
+                                MathTextSanitizer.sanitize(m.getContent()),
+                                activity.getStudentName())
+                        : m.getContent(),
                 "hasImage", m.isHasImage(),
                 "riskScore", m.getRiskScore(),
                 "questionPivoted", m.isQuestionPivoted(),
@@ -481,18 +485,29 @@ public class TeacherAnalyticsController {
         String curriculum = classroom.getCurriculumReference() == null
                 ? "หลักสูตรแกนกลางการศึกษาขั้นพื้นฐานของประเทศไทย" : classroom.getCurriculumReference();
 
-        String materialSnippet = materialRepository.findTop2ByClassroomIdOrderByIdAsc(classroom.getId()).stream()
-                .map(CourseMaterial::getContentChunk)
-                .filter(Objects::nonNull)
-                .map(s -> s.substring(0, Math.min(400, s.length())))
-                .reduce("", (a, b) -> a + "\n" + b);
-
         Map<String, Integer> progress = parseProgress(activity.getProgressByTopicJson());
+        List<String> focusTopicNames = progress.entrySet().stream()
+                .sorted(Map.Entry.comparingByValue())
+                .limit(3)
+                .map(Map.Entry::getKey)
+                .toList();
         List<String> focusTopics = progress.entrySet().stream()
                 .sorted(Map.Entry.comparingByValue())
                 .limit(3)
                 .map(e -> e.getKey() + " (" + e.getValue() + "%)")
                 .toList();
+
+        List<CourseMaterial> allMaterials = materialRepository.findByClassroomId(classroom.getId());
+        List<CourseMaterial> selectedMaterials = selectOralQuizMaterials(allMaterials, focusTopicNames);
+        String materialSnippet = selectedMaterials.stream()
+                .filter(m -> m.getContentChunk() != null && !m.getContentChunk().isBlank())
+                .map(m -> {
+                    String chunk = m.getContentChunk().trim();
+                    String trimmed = chunk.substring(0, Math.min(600, chunk.length()));
+                    String fileLabel = (m.getFileName() == null || m.getFileName().isBlank()) ? "เอกสารวิชา" : m.getFileName();
+                    return "[" + fileLabel + " · หน้า " + m.getPageNumber() + "]\n" + trimmed;
+                })
+                .reduce("", (a, b) -> a.isEmpty() ? b : a + "\n\n" + b);
 
         if (geminiService.isApiKeyConfigured()) {
             String systemPrompt = """
@@ -596,6 +611,34 @@ public class TeacherAnalyticsController {
                 4. **คำถามประยุกต์สถานการณ์ใหม่:** ลองยกตัวอย่างเหตุการณ์ในชีวิตประจำวันที่ต้องใช้ความรู้เรื่อง %s มาแก้ปัญหา 1 ตัวอย่าง
                    - *จุดสังเกต:* เชื่อมโยงทฤษฎีกับบริบทจริงได้อย่างถูกต้อง
                 """.formatted(a.getStudentName(), subject, topicText, topicText, topicText);
+    }
+
+    private List<CourseMaterial> selectOralQuizMaterials(List<CourseMaterial> allMaterials, List<String> focusTopicNames) {
+        if (allMaterials == null || allMaterials.isEmpty()) {
+            return List.of();
+        }
+        List<CourseMaterial> ordered = allMaterials.stream()
+                .sorted(java.util.Comparator.comparing((CourseMaterial m) -> m.getFileName() == null ? "" : m.getFileName())
+                        .thenComparingInt(CourseMaterial::getPageNumber))
+                .toList();
+        if (focusTopicNames != null && !focusTopicNames.isEmpty()) {
+            List<String> keywords = focusTopicNames.stream()
+                    .map(k -> k.startsWith("lesson-") ? k.substring(7).replace("-", " ") : k)
+                    .map(s -> s.trim().toLowerCase())
+                    .filter(s -> s.length() >= 2)
+                    .toList();
+            List<CourseMaterial> matched = ordered.stream()
+                    .filter(m -> {
+                        String text = (m.getContentChunk() == null ? "" : m.getContentChunk()).toLowerCase();
+                        return keywords.stream().anyMatch(text::contains);
+                    })
+                    .limit(4)
+                    .toList();
+            if (!matched.isEmpty()) {
+                return matched;
+            }
+        }
+        return ChatbotController.sampleEvenly(ordered, 4);
     }
 
     private Map<String, Integer> parseProgress(String json) {

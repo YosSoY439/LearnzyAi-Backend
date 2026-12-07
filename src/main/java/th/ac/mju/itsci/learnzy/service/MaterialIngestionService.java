@@ -218,23 +218,58 @@ public class MaterialIngestionService {
         return new PdfExtraction(totalPages, extractedPages);
     }
 
-    List<CourseMaterial> extractAndBuildChunks(
+    public List<CourseMaterial> extractAndBuildChunks(
             Classroom classroom,
             String originalFileName,
             int totalPages,
             List<PageChunk> pdfBoxPages,
             String geminiFileUri,
             LocalDateTime uploadedTime) {
-        List<PageChunk> effectivePages = pdfBoxPages == null ? List.of() : pdfBoxPages;
-        int totalChars = effectivePages.stream().mapToInt(p -> p.text().length()).sum();
-        boolean sparseText = effectivePages.isEmpty() || (totalChars / Math.max(1, totalPages)) < MIN_AVG_CHARS_PER_PAGE;
-        if (sparseText && geminiFileUri != null && !geminiFileUri.isBlank()) {
+        Map<Integer, PageChunk> pdfBoxByPage = new java.util.LinkedHashMap<>();
+        if (pdfBoxPages != null) {
+            for (PageChunk page : pdfBoxPages) {
+                if (page != null && page.pageNumber() > 0) {
+                    pdfBoxByPage.put(page.pageNumber(), page);
+                }
+            }
+        }
+        int maxPageNum = Math.max(totalPages, pdfBoxByPage.keySet().stream().mapToInt(Integer::intValue).max().orElse(0));
+        boolean hasSparsePages = false;
+        for (int p = 1; p <= maxPageNum; p++) {
+            PageChunk chunk = pdfBoxByPage.get(p);
+            if (chunk == null || chunk.text() == null || chunk.text().trim().length() < MIN_AVG_CHARS_PER_PAGE) {
+                hasSparsePages = true;
+                break;
+            }
+        }
+        Map<Integer, PageChunk> ocrByPage = new java.util.LinkedHashMap<>();
+        if (hasSparsePages && geminiFileUri != null && !geminiFileUri.isBlank()) {
             String ocrText = geminiService.extractScannedPdfText(geminiFileUri, originalFileName);
             if (ocrText != null && !ocrText.isBlank()) {
-                List<PageChunk> ocrPages = parseOcrPages(ocrText, totalPages);
-                if (!ocrPages.isEmpty()) {
-                    effectivePages = ocrPages;
+                for (PageChunk ocrPage : parseOcrPages(ocrText, totalPages)) {
+                    if (ocrPage != null && ocrPage.pageNumber() > 0 && ocrPage.text() != null && !ocrPage.text().isBlank()) {
+                        ocrByPage.put(ocrPage.pageNumber(), ocrPage);
+                    }
                 }
+            }
+        }
+        List<PageChunk> effectivePages = new ArrayList<>();
+        for (int p = 1; p <= maxPageNum; p++) {
+            PageChunk pdfChunk = pdfBoxByPage.get(p);
+            if (pdfChunk != null && pdfChunk.text() != null && pdfChunk.text().trim().length() >= MIN_AVG_CHARS_PER_PAGE) {
+                effectivePages.add(pdfChunk);
+            } else {
+                PageChunk ocrChunk = ocrByPage.get(p);
+                if (ocrChunk != null && ocrChunk.text() != null && !ocrChunk.text().isBlank()) {
+                    effectivePages.add(ocrChunk);
+                } else if (pdfChunk != null && pdfChunk.text() != null && !pdfChunk.text().isBlank()) {
+                    effectivePages.add(pdfChunk);
+                }
+            }
+        }
+        for (Map.Entry<Integer, PageChunk> entry : ocrByPage.entrySet()) {
+            if (entry.getKey() > maxPageNum && entry.getValue() != null && !entry.getValue().text().isBlank()) {
+                effectivePages.add(entry.getValue());
             }
         }
 
@@ -479,7 +514,7 @@ public class MaterialIngestionService {
         }
     }
 
-    record PageChunk(int pageNumber, String text) {}
+    public record PageChunk(int pageNumber, String text) {}
     public record ReindexResult(Long documentId, String fileName, int chunkCount, int vectorCount) {}
     private record PdfExtraction(int totalPages, List<PageChunk> pages) {}
 }

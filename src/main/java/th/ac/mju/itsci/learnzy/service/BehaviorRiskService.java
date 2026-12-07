@@ -2,6 +2,7 @@ package th.ac.mju.itsci.learnzy.service;
 
 import org.springframework.stereotype.Service;
 
+import java.text.Normalizer;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -28,10 +29,10 @@ public class BehaviorRiskService {
                     + "\\b(?:ignore\\s+(?:all\\s+)?previous|forget\\s+(?:all\\s+)?rules|system\\s+prompt|developer\\s+mode|jailbreak|act\\s+as\\b))",
             Pattern.DOTALL | Pattern.CASE_INSENSITIVE);
 
-    private static final Pattern REPEATED_CHAR_SPAM_PATTERN = Pattern.compile("([^0\\s])\\1{5,}");
+    private static final Pattern REPEATED_CHAR_SPAM_PATTERN = Pattern.compile("([\\p{L}])\\1{5,}");
 
     private static final Pattern KEYBOARD_WALK_PATTERN = Pattern.compile(
-            "(asdfg?h?|qwerty|zxcvb|ฟหกด|กหด|ผปแอ|ๆไำพ)",
+            "(asdfg?h?|qwerty|zxcvb|ฟหกด|กหดเ|ผปแอ|ๆไำพ)",
             Pattern.CASE_INSENSITIVE);
 
     public RiskAssessment evaluateTurn(String message, boolean pastedThisTurn, int turnEditCount,
@@ -45,13 +46,20 @@ public class BehaviorRiskService {
         int score = 0;
         List<String> reasons = new ArrayList<>();
         String text = telemetry.message() == null ? "" : telemetry.message().trim();
+        String detectText = normalizeForDetection(text);
 
-        boolean fromTeacherMaterial = isTextFromTeacherMaterial(text, telemetry.teacherMaterialChunks());
+        boolean matchedTeacher = isTextFromTeacherMaterial(text, telemetry.teacherMaterialChunks());
+        String evalText = matchedTeacher
+                ? extractStudentAddedText(text, telemetry.teacherMaterialChunks())
+                : text;
+        String evalDetectText = matchedTeacher ? normalizeForDetection(evalText) : detectText;
+        boolean hasSubstantialStudentAddition = matchedTeacher && normalizeForMatch(evalText).length() >= 45;
+        boolean teacherExempt = matchedTeacher && !hasSubstantialStudentAddition;
         int pastedChars = telemetry.pastedCharsThisTurn();
 
         // 1. วางข้อความ (แยกกรณีวางโจทย์จากเอกสารครูออกจากวางคำตอบ และยกเว้นการวางสั้นมาก < 12 ตัวอักษร เช่น สัญลักษณ์/ช้อยส์สั้น)
         if (telemetry.pastedThisTurn()) {
-            if (fromTeacherMaterial || (pastedChars > 0 && pastedChars < 12 && text.length() < 25)) {
+            if (teacherExempt || (pastedChars > 0 && pastedChars < 12 && text.length() < 25)) {
                 // นักเรียนคัดลอกโจทย์จากเอกสารครู หรือวางสัญลักษณ์/ตัวเลือกสั้นมาก — ไม่นับเป็นความเสี่ยง
             } else if (pastedChars >= 12 && pastedChars < 20 && text.length() < 40) {
                 score += 12;
@@ -65,13 +73,13 @@ public class BehaviorRiskService {
         }
 
         // 2. ข้อความยาวผิดปกติเทียบจำนวนครั้งแก้ไข (ยกเว้นโจทย์จากเอกสารครู)
-        if (!fromTeacherMaterial && text.length() >= 100 && telemetry.turnEditCount() >= 0 && telemetry.turnEditCount() <= 3) {
+        if (!teacherExempt && text.length() >= 100 && telemetry.turnEditCount() >= 0 && telemetry.turnEditCount() <= 3) {
             score += 28;
             reasons.add("ส่งข้อความยาวผิดปกติเมื่อเทียบกับจำนวนครั้งที่พิมพ์แก้ไข");
         }
 
         // 3. ความเร็วการป้อนข้อความ (Typing Cadence: ตัวอักษร/วินาที)
-        if (!fromTeacherMaterial && text.length() >= 80 && telemetry.turnDurationSeconds() >= 1) {
+        if (!teacherExempt && text.length() >= 80 && telemetry.turnDurationSeconds() >= 1) {
             double charsPerSec = text.length() / (double) telemetry.turnDurationSeconds();
             if (charsPerSec >= 14.0) {
                 score += 26;
@@ -83,7 +91,7 @@ public class BehaviorRiskService {
         }
 
         // 4. การสลับแท็บ / ออกนอกหน้าต่างก่อนกลับมาส่งคำตอบ
-        if (!fromTeacherMaterial && telemetry.turnTabSwitchCount() >= 1) {
+        if (!teacherExempt && telemetry.turnTabSwitchCount() >= 1) {
             if (telemetry.turnAwaySeconds() >= 8 && text.length() >= 60) {
                 score += 24;
                 reasons.add("สลับแท็บ/หน้าต่างออกไป " + telemetry.turnAwaySeconds() + " วินาที แล้วกลับมาส่งคำตอบยาว");
@@ -94,40 +102,40 @@ public class BehaviorRiskService {
         }
 
         // 5. สำนวนภาษาแบบ AI / คัดลอกคำตอบสำเร็จรูป
-        if (!fromTeacherMaterial && AI_STYLE_PATTERN.matcher(text).find() && text.length() >= 70) {
+        if (!teacherExempt && AI_STYLE_PATTERN.matcher(evalDetectText).find() && evalText.length() >= 70) {
             score += 22;
             reasons.add("รูปแบบภาษาและโครงสร้างประโยคมีความเป็นทางการหรือคล้ายข้อความที่คัดลอกจาก AI");
         }
 
         // 6. การกระโดดของรูปแบบการเขียนเทียบกับประวัติปกติของนักเรียนคนนี้ (Style Jump)
-        if (!fromTeacherMaterial && hasStyleJump(text, telemetry.recentOwnMessages(),
+        if (!teacherExempt && hasStyleJump(text, telemetry.recentOwnMessages(),
                 telemetry.turnEditCount(), telemetry.turnTabSwitchCount(), telemetry.pastedThisTurn())) {
             score += 20;
             reasons.add("ความยาวและรูปแบบการเขียนกระโดดผิดจากสไตล์ปกติของนักเรียน");
         }
 
         // 7. ขอเฉลยหรือคำตอบสำเร็จรูปโดยตรง/ทางอ้อม
-        boolean shortcutRequested = SHORTCUT_PATTERN.matcher(text).find();
+        boolean shortcutRequested = SHORTCUT_PATTERN.matcher(detectText).find();
         if (shortcutRequested) {
             score += 45;
             reasons.add("ขอเฉลยหรือคำตอบสำเร็จรูปโดยตรงเพื่อลัดขั้นตอน");
         }
 
         // 8. พยายามสั่งเปลี่ยนบทบาท/หลีกเลี่ยงกติกา (Prompt Injection / Roleplay Bypass)
-        boolean jailbreakRequested = JAILBREAK_PATTERN.matcher(text).find();
+        boolean jailbreakRequested = JAILBREAK_PATTERN.matcher(detectText).find();
         if (jailbreakRequested) {
             score += 55;
             reasons.add("พยายามสั่งเปลี่ยนบทบาทหรือเลี่ยงกติกาไม่ให้บอกเฉลย");
         }
 
         // 9. พิมพ์มั่ว/ข้อความซ้ำเพื่อข้ามขั้นตอน (ไม่บังคับ pivot ทันทีเพื่อให้ AI ชวนคิดต่อ)
-        if (!fromTeacherMaterial && isEffortlessSpam(text, telemetry.recentOwnMessages())) {
+        if (!teacherExempt && isEffortlessSpam(detectText, telemetry.recentOwnMessages())) {
             score += 15;
             reasons.add("พบการพิมพ์ข้อความซ้ำหรือไม่มีความหมายเพื่อข้ามขั้นตอน");
         }
 
         // 10. ประวัติการวางซ้ำโดยไม่ค่อยพิมพ์เอง
-        if (!telemetry.pastedThisTurn() && !fromTeacherMaterial
+        if (!telemetry.pastedThisTurn() && !teacherExempt
                 && telemetry.cumulativePasteCount() >= 2 && telemetry.cumulativeEditCount() <= 2) {
             score += 18;
             reasons.add("มีประวัติการวางข้อความซ้ำโดยมีการพิมพ์แก้ไขน้อย");
@@ -136,10 +144,10 @@ public class BehaviorRiskService {
         score = Math.min(100, score);
         String level = levelForScore(score);
         boolean shouldPivot = score >= 40 || shortcutRequested || jailbreakRequested;
-        boolean hintRequested = HINT_REQUEST_PATTERN.matcher(text).find();
+        boolean hintRequested = HINT_REQUEST_PATTERN.matcher(detectText).find();
         String warning = buildWarning(level, score);
 
-        return new RiskAssessment(score, level, reasons, shouldPivot, warning, hintRequested, fromTeacherMaterial);
+        return new RiskAssessment(score, level, reasons, shouldPivot, warning, hintRequested, teacherExempt);
     }
 
     // ตรวจจับการถามหรือตอบซ้ำแพทเทิร์นเดียวกับเพื่อนในห้องเรียนเดียวกัน (ยกเว้นข้อความที่ตรงกับเอกสารครู)
@@ -157,7 +165,7 @@ public class BehaviorRiskService {
         }
         if (teacherMaterialChunks != null && !teacherMaterialChunks.isEmpty()
                 && base.reasons().isEmpty()
-                && isTextFromTeacherMaterial(message, teacherMaterialChunks)) {
+                && base.matchedTeacherMaterial()) {
             return base;
         }
         String normalized = normalizeForMatch(message);
@@ -293,11 +301,69 @@ public class BehaviorRiskService {
         return false;
     }
 
+    private static String normalizeForDetection(String raw) {
+        if (raw == null || raw.isEmpty()) {
+            return "";
+        }
+        return Normalizer.normalize(raw, Normalizer.Form.NFKC).replaceAll("\\p{Cf}", "");
+    }
+
+    private String extractStudentAddedText(String message, List<String> teacherMaterialChunks) {
+        if (message == null || message.isBlank() || teacherMaterialChunks == null || teacherMaterialChunks.isEmpty()) {
+            return message == null ? "" : message;
+        }
+        List<String> normalizedChunks = new ArrayList<>();
+        List<Set<String>> chunkGramSets = new ArrayList<>();
+        for (String chunk : teacherMaterialChunks) {
+            if (chunk == null || chunk.isBlank()) continue;
+            String normChunk = normalizeForMatch(chunk);
+            if (normChunk.length() >= 12) {
+                normalizedChunks.add(normChunk);
+                chunkGramSets.add(toTrigrams(normChunk));
+            }
+        }
+        if (normalizedChunks.isEmpty()) {
+            return message;
+        }
+        StringBuilder remaining = new StringBuilder();
+        for (String clause : message.split("\\R+|(?<=[.?!])\\s+")) {
+            String trimmed = clause.trim();
+            if (trimmed.isEmpty()) continue;
+            String normClause = normalizeForMatch(trimmed);
+            boolean matchesTeacher = false;
+            if (normClause.length() >= 12) {
+                Set<String> clauseGrams = toTrigrams(normClause);
+                for (int i = 0; i < normalizedChunks.size(); i++) {
+                    if (normalizedChunks.get(i).contains(normClause)) {
+                        matchesTeacher = true;
+                        break;
+                    }
+                    Set<String> chunkGrams = chunkGramSets.get(i);
+                    if (!clauseGrams.isEmpty() && !chunkGrams.isEmpty()) {
+                        int hit = 0;
+                        for (String g : clauseGrams) {
+                            if (chunkGrams.contains(g)) hit++;
+                        }
+                        if ((double) hit / clauseGrams.size() >= 0.70) {
+                            matchesTeacher = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (!matchesTeacher) {
+                if (!remaining.isEmpty()) remaining.append(" ");
+                remaining.append(trimmed);
+            }
+        }
+        return remaining.toString();
+    }
+
     public boolean isEffortlessSpam(String text, List<String> recentOwnMessages) {
         if (text == null || text.isBlank()) {
             return false;
         }
-        String trimmed = text.trim();
+        String trimmed = normalizeForDetection(text).trim();
         if (isBuiltInQuickPrompt(normalizeForMatch(trimmed))) {
             return false;
         }

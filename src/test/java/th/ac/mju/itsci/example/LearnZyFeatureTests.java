@@ -1648,10 +1648,35 @@ class LearnZyFeatureTests {
                 assertEquals(Boolean.TRUE, ReflectionTestUtils.invokeMethod(
                                 ChatbotController.class, "isSlideOrDocumentQuery", "สรุปเนื้อหาจากสไลด์วันนี้"));
                 assertEquals(Boolean.FALSE, ReflectionTestUtils.invokeMethod(
+                                ChatbotController.class, "isSlideOrDocumentQuery", "สรุปเนื้อหาแรงเสียดทาน"));
+                assertEquals(Boolean.FALSE, ReflectionTestUtils.invokeMethod(
                                 ChatbotController.class, "isSlideOrDocumentQuery",
                                 "อธิบายเรื่อง Third Conditional ในสไลด์หน่อย"));
 
-                // 5. sampleEvenly: spreads coverage evenly across start, middle, and last pages without duplicates
+                // 5. buildRagQuery: enriches short follow-ups with recent turn context while leaving explicit refs intact
+                List<ChatbotController.ChatTurn> prior = List.of(
+                                new ChatbotController.ChatTurn("user", "อธิบายเรื่องแรงเสียดทานสถิตหน่อยครับ"),
+                                new ChatbotController.ChatTurn("assistant", "Step 1: แรงเสียดทานสถิตสูงสุดคำนวณจาก fₛ = μₛN"));
+                String enriched = ReflectionTestUtils.invokeMethod(
+                                ChatbotController.class, "buildRagQuery", "ทำไมใช้สูตรนี้", prior);
+                assertNotNull(enriched);
+                assertTrue(enriched.contains("ทำไมใช้สูตรนี้"));
+                assertTrue(enriched.contains("แรงเสียดทานสถิต"));
+                String pageSpecific = ReflectionTestUtils.invokeMethod(
+                                ChatbotController.class, "buildRagQuery", "ดูหน้า 5", prior);
+                assertEquals("ดูหน้า 5", pageSpecific);
+
+                // 6. scrubOutboundPii: redacts Thai IDs, mobile phones, and emails while leaving equations untouched
+                String scrubbed = ReflectionTestUtils.invokeMethod(
+                                ChatbotController.class, "scrubOutboundPii",
+                                "ติดต่อ 089-123-4567 อีเมล student@mju.ac.th เลขบัตร 1100500123456 แต่มวล 12.5 kg ความเร็ว 1000 m/s");
+                assertNotNull(scrubbed);
+                assertTrue(scrubbed.contains("[REDACTED_PHONE]"));
+                assertTrue(scrubbed.contains("[REDACTED_EMAIL]"));
+                assertTrue(scrubbed.contains("[REDACTED_ID]"));
+                assertTrue(scrubbed.contains("มวล 12.5 kg ความเร็ว 1000 m/s"));
+
+                // 7. sampleEvenly: spreads coverage evenly across start, middle, and last pages without duplicates
                 List<CourseMaterial> twentyPages = new java.util.ArrayList<>();
                 for (int p = 1; p <= 20; p++) {
                         CourseMaterial cm = new CourseMaterial();
@@ -1667,6 +1692,44 @@ class LearnZyFeatureTests {
                 assertEquals(1, sampled.get(0).getPageNumber());
                 assertEquals(20, sampled.get(4).getPageNumber());
                 assertEquals(5, sampled.stream().map(CourseMaterial::getPageNumber).distinct().count());
+        }
+
+        @Test
+        void perPageOcrMergeKeepsDenseDigitalPagesAndFillsSparseScannedPages() {
+                var geminiMock = org.mockito.Mockito.mock(th.ac.mju.itsci.learnzy.service.GeminiService.class);
+                org.mockito.Mockito.when(geminiMock.extractScannedPdfText(
+                                "https://generativelanguage.googleapis.com/v1beta/files/mixed", "mixed.pdf"))
+                                .thenReturn("[PAGE 1]\nข้อความ OCR หน้า 1\n[PAGE 2]\nภาพสแกนสมการแรงเสียดทาน f = μN บนหน้า 2");
+                org.mockito.Mockito.when(geminiMock.generateDocumentEmbedding(
+                                org.mockito.ArgumentMatchers.anyString(), org.mockito.ArgumentMatchers.anyString()))
+                                .thenReturn(List.of(0.1, 0.2));
+
+                MaterialIngestionService service = new MaterialIngestionService(
+                                org.mockito.Mockito.mock(th.ac.mju.itsci.learnzy.repository.ClassroomRepository.class),
+                                org.mockito.Mockito.mock(CourseMaterialRepository.class),
+                                org.mockito.Mockito.mock(CourseDocumentRepository.class),
+                                org.mockito.Mockito.mock(th.ac.mju.itsci.learnzy.repository.StudentMaterialRequestRepository.class),
+                                org.mockito.Mockito.mock(th.ac.mju.itsci.learnzy.repository.FaqCacheEntryRepository.class),
+                                geminiMock,
+                                new tools.jackson.databind.ObjectMapper(),
+                                org.mockito.Mockito.mock(org.springframework.transaction.support.TransactionTemplate.class));
+
+                Classroom room = new Classroom();
+                room.setId(88L);
+                String densePage1 = "เนื้อหาสไลด์ดิจิทัลหน้าแรกที่สกัดได้ครบถ้วนสมบูรณ์จาก PDFBox เกินสี่สิบตัวอักษรแน่นอน";
+                List<CourseMaterial> chunks = service.extractAndBuildChunks(
+                                room,
+                                "mixed.pdf",
+                                2,
+                                List.of(new MaterialIngestionService.PageChunk(1, densePage1)),
+                                "https://generativelanguage.googleapis.com/v1beta/files/mixed",
+                                java.time.LocalDateTime.now());
+
+                assertEquals(2, chunks.size());
+                assertEquals(1, chunks.get(0).getPageNumber());
+                assertEquals(densePage1, chunks.get(0).getContentChunk());
+                assertEquals(2, chunks.get(1).getPageNumber());
+                assertTrue(chunks.get(1).getContentChunk().contains("แรงเสียดทาน"));
         }
 
         @Test
