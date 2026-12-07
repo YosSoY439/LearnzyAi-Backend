@@ -33,9 +33,11 @@ import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicLong;
@@ -48,8 +50,12 @@ public class GeminiService {
 
     public static final int DEFAULT_EMBEDDING_DIM = 768;
 
-    private static final int MAX_CONTENT_ATTEMPTS = 3;
+    private static final int MAX_CONTENT_ATTEMPTS = 4;
     private static final int FALLBACK_MODEL_FIRST_ATTEMPT = 1;
+    private static final List<String> EMERGENCY_FALLBACK_URLS = List.of(
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent",
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-lite-latest:generateContent"
+    );
     private static final int CONTEXT_CACHE_MIN_CHARS = 3_800;
     private static final long CONTEXT_CACHE_TTL_MILLIS = 1_500_000L;
     private static final long CONTEXT_CACHE_FAILURE_COOLDOWN_MILLIS = 180_000L;
@@ -82,7 +88,7 @@ public class GeminiService {
     @Value("${gemini.api.url:https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent}")
     private String apiUrl;
 
-    @Value("${gemini.fallback.url:https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent}")
+    @Value("${gemini.fallback.url:https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-lite-latest:generateContent}")
     private String fallbackUrl;
 
     @Value("${gemini.complex.url:}")
@@ -352,8 +358,8 @@ public class GeminiService {
                     usedContextCache = false;
                     rawResponse = generateContentWithRetry(
                             inlineRequestBody, inlineRequestBody, tier, preferFallbackFirst);
-                } else if (hasFileDataParts(contents) && (status == 400 || status == 403 || status == 404)) {
-                    // กรณี Gemini File URI หมดอายุ ถูกลบ หรือเปลี่ยน GEMINI_API_KEY คนละโปรเจกต์ → ตัด fileData แล้วใช้ข้อความที่สกัดจาก PDF ใน systemPrompt แทน
+                } else if (hasFileDataParts(contents) && (status == 400 || status == 403 || status == 404 || status == 503)) {
+                    // กรณี Gemini File URI หมดอายุ ถูกลบ หรือโมเดลรับไฟล์ PDF แล้ว overload (503) → ตัด fileData แล้วใช้ข้อความที่สกัดจาก PDF ใน systemPrompt แทน
                     System.err.println("Gemini rejected fileData URI (HTTP " + status
                             + "); retrying with extracted text context only");
                     List<Object> textOnlyContents = stripFileDataParts(contents);
@@ -524,7 +530,7 @@ public class GeminiService {
                 if (usedContextCache)
                     invalidateContextCache(targetUrl, systemPrompt);
                 System.err.println("Gemini stream returned HTTP " + response.statusCode()
-                        + "; switching directly to fallback model");
+                        + " on " + targetUrl + "; switching directly to fallback model");
                 ChatGenerationResult fallback = askChatbotRoutedInternal(
                         systemPrompt, contents, latestUserText, tier, true);
                 if (onChunk != null && fallback.reply() != null)
@@ -1110,9 +1116,13 @@ public class GeminiService {
             Map<String, Object> fallbackRequestBody, RoutingTier tier, boolean preferFallbackFirst) {
         String preferredUrl = resolveUrlForTier(tier);
         boolean hasFallback = fallbackUrl != null && !fallbackUrl.isBlank();
+        Set<String> triedUrls = new HashSet<>();
+        boolean lastWasModelError = false;
 
         for (int attempt = 0; attempt < MAX_CONTENT_ATTEMPTS; attempt++) {
-            String targetUrl = resolveAttemptUrl(preferredUrl, hasFallback, preferFallbackFirst, attempt);
+            String targetUrl = resolveRetryAttemptUrl(
+                    preferredUrl, hasFallback, preferFallbackFirst, attempt, lastWasModelError, triedUrls);
+            triedUrls.add(targetUrl);
             boolean switchedModel = !targetUrl.equals(preferredUrl);
             Map<String, Object> bodyToSend = (switchedModel && fallbackRequestBody != null)
                     ? fallbackRequestBody
@@ -1128,28 +1138,47 @@ public class GeminiService {
                         .body(String.class);
             } catch (RestClientResponseException e) {
                 int status = e.getStatusCode().value();
-                boolean canSwitchModelOn404 = status == 404 && attempt < MAX_CONTENT_ATTEMPTS - 1
-                        && !resolveAttemptUrl(preferredUrl, hasFallback, preferFallbackFirst, attempt + 1).equals(targetUrl);
-                if ((!isRetryableStatus(status) && !canSwitchModelOn404) || attempt == MAX_CONTENT_ATTEMPTS - 1) {
+                lastWasModelError = status == 503 || status == 429 || status == 404;
+                String nextUrl = attempt < MAX_CONTENT_ATTEMPTS - 1
+                        ? resolveRetryAttemptUrl(
+                                preferredUrl, hasFallback, preferFallbackFirst, attempt + 1, lastWasModelError, triedUrls)
+                        : targetUrl;
+                boolean switchingModel = !nextUrl.equals(targetUrl);
+                if ((!isRetryableStatus(status) && !(status == 404 && switchingModel))
+                        || attempt == MAX_CONTENT_ATTEMPTS - 1) {
                     System.err.println("Gemini HTTP " + status + " on " + targetUrl + ": " + e.getResponseBodyAsString());
                     throw e;
                 }
-                long delayMillis = canSwitchModelOn404 ? 200L : retryDelayMillis(attempt, e.getResponseHeaders());
+                long delayMillis = switchingModel ? 250L : retryDelayMillis(attempt, e.getResponseHeaders());
                 System.err.println("Gemini returned HTTP " + status + " on " + targetUrl
                         + "; retrying in " + delayMillis + " ms");
                 pauseBeforeRetry(delayMillis);
             } catch (ResourceAccessException e) {
+                lastWasModelError = false;
                 handleRetryableClientError(e, attempt, targetUrl);
             } catch (RestClientException e) {
                 // Spring 7 RestClient หุ้ม SocketTimeoutException/IOException ระหว่างอ่าน response header เป็น RestClientException
                 if (!isNetworkOrTimeoutError(e)) {
                     throw e;
                 }
+                lastWasModelError = false;
                 handleRetryableClientError(e, attempt, targetUrl);
             }
         }
         throw new ResponseStatusException(
                 HttpStatus.BAD_GATEWAY, "Gemini ไม่ตอบกลับหลังจากลองซ้ำแล้ว");
+    }
+
+    private String resolveRetryAttemptUrl(String preferredUrl, boolean hasFallback,
+            boolean preferFallbackFirst, int attempt, boolean lastWasModelError, Set<String> triedUrls) {
+        if (attempt >= 2 && lastWasModelError) {
+            for (String emergencyUrl : EMERGENCY_FALLBACK_URLS) {
+                if (!triedUrls.contains(emergencyUrl)) {
+                    return emergencyUrl;
+                }
+            }
+        }
+        return resolveAttemptUrl(preferredUrl, hasFallback, preferFallbackFirst, attempt);
     }
 
     private String resolveAttemptUrl(String preferredUrl, boolean hasFallback,

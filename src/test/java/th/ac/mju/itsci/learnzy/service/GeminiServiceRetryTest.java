@@ -449,6 +449,94 @@ class GeminiServiceRetryTest {
         assertTrue(requestBodies.get(0).contains("8192"));
     }
 
+    @Test
+    void askChatbotRecoversViaEmergencyFallbackWhenPrimaryAndFallbackReturn503() {
+        List<String> calledUrls = new ArrayList<>();
+        String emergencyUrl = "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent";
+        RestClient mockRestClient = restClientFor(uri -> {
+            calledUrls.add(uri.toString());
+            if (uri.toString().equals(emergencyUrl)) {
+                return jsonOkResponse(VALID_GEMINI_JSON);
+            }
+            return errorResponse(HttpStatus.SERVICE_UNAVAILABLE,
+                    "{\"error\":{\"code\":503,\"message\":\"This model is currently experiencing high demand.\"}}");
+        });
+
+        GeminiService service = createService(mockRestClient, mockRestClient, mock(HttpClient.class));
+        GeminiService.ChatGenerationResult result = service.askChatbotRouted(
+                "คุณคือผู้ช่วยสอนฟิสิกส์",
+                List.of(Map.of("role", "user", "parts", List.of(Map.of("text", "อธิบายแรงเสียดทานหน่อยครับ")))),
+                "อธิบายแรงเสียดทานหน่อยครับ");
+
+        assertEquals("คำตอบจากโมเดลสำรองเรียบร้อยครับ", result.reply());
+        assertEquals(List.of(PRIMARY_URL, FALLBACK_URL, emergencyUrl), calledUrls);
+    }
+
+    @Test
+    void askChatbotStripsFileDataAndRetriesWhenGeminiReturns503() {
+        List<String> requestBodies = new ArrayList<>();
+        ClientHttpRequestFactory factory = (uri, httpMethod) -> new ClientHttpRequest() {
+            private final HttpHeaders headers = new HttpHeaders();
+            private final Map<String, Object> attributes = new HashMap<>();
+            private final ByteArrayOutputStream body = new ByteArrayOutputStream();
+
+            @Override
+            public HttpMethod getMethod() {
+                return httpMethod;
+            }
+
+            @Override
+            public URI getURI() {
+                return uri;
+            }
+
+            @Override
+            public Map<String, Object> getAttributes() {
+                return attributes;
+            }
+
+            @Override
+            public HttpHeaders getHeaders() {
+                return headers;
+            }
+
+            @Override
+            public OutputStream getBody() {
+                return body;
+            }
+
+            @Override
+            public ClientHttpResponse execute() {
+                String payload = body.toString(StandardCharsets.UTF_8);
+                requestBodies.add(payload);
+                if (payload.contains("fileData")) {
+                    return errorResponse(HttpStatus.SERVICE_UNAVAILABLE,
+                            "{\"error\":{\"code\":503,\"message\":\"High demand\"}}");
+                }
+                return jsonOkResponse(VALID_GEMINI_JSON);
+            }
+        };
+        RestClient mockRestClient = RestClient.builder().requestFactory(factory).build();
+        GeminiService service = createService(mockRestClient, mockRestClient, mock(HttpClient.class));
+
+        List<Object> contents = List.of(Map.of(
+                "role", "user",
+                "parts", List.of(
+                        Map.of("text", "ช่วยดูโจทย์ในรูปภาพนี้และชวนคิดทีละขั้นตอนหน่อยครับ"),
+                        Map.of("fileData", Map.of(
+                                "mimeType", "application/pdf",
+                                "fileUri", "https://generativelanguage.googleapis.com/v1beta/files/heavy-doc")))));
+
+        GeminiService.ChatGenerationResult result = service.askChatbotRouted(
+                "เนื้อหาที่สกัดจาก PDF ของอาจารย์",
+                contents,
+                "ช่วยดูโจทย์ในรูปภาพนี้และชวนคิดทีละขั้นตอนหน่อยครับ");
+
+        assertEquals("คำตอบจากโมเดลสำรองเรียบร้อยครับ", result.reply());
+        assertTrue(requestBodies.stream().anyMatch(b -> b.contains("fileData")));
+        assertTrue(!requestBodies.get(requestBodies.size() - 1).contains("fileData"));
+    }
+
     private GeminiService createService(RestClient restClient, RestClient cacheClient, HttpClient streamingClient) {
         GeminiService service = new GeminiService(new ObjectMapper(), restClient, cacheClient, streamingClient);
         ReflectionTestUtils.setField(service, "apiKey", "test-api-key");

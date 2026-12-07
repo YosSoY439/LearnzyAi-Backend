@@ -597,7 +597,8 @@ public class ChatbotController {
 
         int turnsBeforeCurrent = Math.max(0, turnsToSend.size() - 1);
         List<String> activeFileUris = List.of();
-        if (classroom != null && !availableMaterials.isEmpty()
+        boolean skipPdfBinaryWithImage = hasImage && referenceContext != null && referenceContext.length() >= 300;
+        if (classroom != null && !availableMaterials.isEmpty() && !skipPdfBinaryWithImage
                 && shouldAttachPdfFileData(latestUserText, referenceContext, turnsBeforeCurrent)) {
             List<CourseMaterial> uriCandidates = referenceMaterials.isEmpty() ? availableMaterials : referenceMaterials;
             materialIngestionService.refreshExpiredGeminiFileUris(classroom.getId(), uriCandidates);
