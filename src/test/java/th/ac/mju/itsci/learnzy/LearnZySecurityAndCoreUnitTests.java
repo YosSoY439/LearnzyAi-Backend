@@ -612,12 +612,22 @@ class LearnZySecurityAndCoreUnitTests {
         var fallback = controller.resolveChapterTopic("", "จัดหมวดหมู่เสียงโน้ตดนตรี", itRoom, Map.of());
         assertEquals("lesson-เทคโนโลยีสารสนเทศ", fallback.key());
 
-        // Short real answers count as attempts (not skipped as askingOnly), while greetings/next-step stay askingOnly
+        // Short real answers count as attempts (not skipped as askingOnly), while greetings/practice/curiosity chips stay askingOnly
         assertFalse(controller.isPureExplanationOrHintRequest("Field"));
         assertFalse(controller.isPureExplanationOrHintRequest("One-to-Many"));
         assertFalse(controller.isPureExplanationOrHintRequest("ผิดครับ"));
+        assertFalse(controller.isPureExplanationOrHintRequest("เพราะแรงเสียดทานต้านการเคลื่อนที่ครับ"));
+        assertFalse(controller.isPureExplanationOrHintRequest("ตอบ 40 นิวตันครับ"));
+        assertFalse(controller.isPureExplanationOrHintRequest("42"));
+        assertFalse(controller.isPureExplanationOrHintRequest("F = ma เพราะมีแรงลัพธ์กระทำ"));
         assertTrue(controller.isPureExplanationOrHintRequest("สวัสดีครับ"));
         assertTrue(controller.isPureExplanationOrHintRequest("เข้าใจแล้ว ไป Step ถัดไปได้เลย"));
+        assertTrue(controller.isPureExplanationOrHintRequest("ขอลองทำโจทย์ฝึกคิด 1 ข้อแบบสถานการณ์ใกล้ตัวหน่อยครับ ค่อย ๆ พาฉันคิดทีละขั้นนะ"));
+        assertTrue(controller.isPureExplanationOrHintRequest("ช่วยปูพื้นฐานและสรุปภาพรวมเรื่องสำคัญของวิชาฟิสิกส์ ม.4 (บทที่ 2 แรงและกฎการเคลื่อนที่, หน่วยที่ 1)"));
+        assertTrue(controller.isPureExplanationOrHintRequest("ช่วยปูพื้นฐานเรื่องนี้ให้หน่อยครับ"));
+        assertTrue(controller.isPureExplanationOrHintRequest("เรื่องนี้เอาไปใช้ในชีวิตจริงยังไง?"));
+        assertTrue(controller.isPureExplanationOrHintRequest("จุดไหนที่คนมักสับสนบ่อยสุด?"));
+        assertTrue(controller.isPureExplanationOrHintRequest("สรุปสั้น ๆ 3 บรรทัด"));
 
         // Tiny symbol/option paste (< 12 chars) is not flagged as cheating; longer paste still is
         BehaviorRiskService riskService = new BehaviorRiskService();

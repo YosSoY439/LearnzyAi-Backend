@@ -1215,9 +1215,11 @@ class LearnZyFeatureTests {
                         // Zero-PII: ชื่อจริงนักเรียนห้ามหลุดเข้า systemPrompt ที่ส่งไป Gemini เด็ดขาด!
                         assertFalse(prompt.contains(secretRealStudentName));
                         assertTrue(prompt.contains("STU-"));
-                        // Personalization & Core Exercise ต้องถูกส่งเข้า prompt จริง
+                        // Personalization, Core Curriculum First, & suggestedQuestions ต้องถูกส่งเข้า prompt จริง
                         assertTrue(prompt.contains("ฟุตบอล, อวกาศ"));
                         assertTrue(prompt.contains("แรงเสียดทานสถิตสูงสุด"));
+                        assertTrue(prompt.contains("Core Curriculum First"));
+                        assertTrue(prompt.contains("suggestedQuestions"));
 
                         // 3. ตรวจ Curriculum Presets มีอย่างน้อย 7 รายการ (รวมเคมีและระดับอุดมศึกษา)
                         // พร้อม coreProblemSet
@@ -1511,11 +1513,12 @@ class LearnZyFeatureTests {
         void chatbotMetaExtractionPdfGatingAndActionSanitizationWork() {
                 Object chatbotTarget = AopTestUtils.getUltimateTargetObject(chatbotController);
 
-                // 1. Fenced + multiline [[LEARNZY_META:...]] with JSON array inside
+                // 1. Fenced + multiline [[LEARNZY_META:...]] with JSON array inside (including suggestedQuestions)
                 String fencedMultiline = "ลองคิดขั้นนี้ต่อนะครับ\n```json\n[[LEARNZY_META:{\n"
                                 + "  \"topic\": \"แรงเสียดทาน\",\n"
                                 + "  \"masteryDelta\": 10,\n"
-                                + "  \"suggestedActions\": [\"HINT\", \"NEXT_STEP\"]\n"
+                                + "  \"suggestedActions\": [\"HINT\", \"NEXT_STEP\"],\n"
+                                + "  \"suggestedQuestions\": [\"ทำไมแรงเสียดทานสถิตมากกว่าจลน์?\", \"ขอเฉลยข้อนี้เลยครับ\", \"ถ้าพื้นเอียงจะคิด N ยังไง?\", \"ขอตัวอย่างในชีวิตจริง\", \"คำถามเกินลำดับที่ 4\"]\n"
                                 + "}]]\n```";
                 Object parsedFenced = ReflectionTestUtils.invokeMethod(
                                 chatbotTarget, "extractAndStripMeta", fencedMultiline);
@@ -1525,6 +1528,11 @@ class LearnZyFeatureTests {
                 assertEquals(10, (Integer) ReflectionTestUtils.invokeMethod(parsedFenced, "masteryDelta"));
                 assertEquals(List.of("HINT", "NEXT_STEP"),
                                 ReflectionTestUtils.invokeMethod(parsedFenced, "suggestedActions"));
+                assertEquals(List.of(
+                                "ทำไมแรงเสียดทานสถิตมากกว่าจลน์?",
+                                "ถ้าพื้นเอียงจะคิด N ยังไง?",
+                                "ขอตัวอย่างในชีวิตจริง"),
+                                ReflectionTestUtils.invokeMethod(parsedFenced, "suggestedQuestions"));
 
                 // 2. Single-bracket [LEARNZY_META:...] and truncated tails never leak raw JSON
                 String singleBracket = "เกือบถูกแล้วครับ\n[LEARNZY_META:{\"topic\":\"กฎนิวตัน\",\"masteryDelta\":5,\"suggestedActions\":[\"HINT\"]}]";
@@ -1540,9 +1548,9 @@ class LearnZyFeatureTests {
                 assertEquals("มาดูทีละขั้นกันครับ", truncatedReply);
                 assertFalse(truncatedReply.contains("LEARNZY_META"));
 
-                // 3. Quality-first always-attach PDF fileData grounding
+                // 3. Selective PDF fileData grounding (visual/doc cues or sparse text only; skip greetings/normal rich-text turns)
                 String richContext = "บทเรียนเรื่องกฎของนิวตันและแรงเสียดทาน ".repeat(12);
-                assertEquals(Boolean.TRUE, ReflectionTestUtils.invokeMethod(
+                assertEquals(Boolean.FALSE, ReflectionTestUtils.invokeMethod(
                                 ChatbotController.class, "shouldAttachPdfFileData",
                                 "ข้อนี้แทนค่า F = ma ยังไงต่อครับ", richContext, 4));
                 assertEquals(Boolean.TRUE, ReflectionTestUtils.invokeMethod(
@@ -1551,11 +1559,14 @@ class LearnZyFeatureTests {
                 assertEquals(Boolean.TRUE, ReflectionTestUtils.invokeMethod(
                                 ChatbotController.class, "shouldAttachPdfFileData",
                                 "ดูกราฟในสไลด์หน้า 3 ไม่เข้าใจครับ", richContext, 5));
-                assertEquals(Boolean.TRUE, ReflectionTestUtils.invokeMethod(
+                assertEquals(Boolean.FALSE, ReflectionTestUtils.invokeMethod(
                                 ChatbotController.class, "shouldAttachPdfFileData",
                                 "สวัสดีครับ", richContext, 2));
+                assertEquals(Boolean.FALSE, ReflectionTestUtils.invokeMethod(
+                                ChatbotController.class, "shouldAttachPdfFileData",
+                                "สวัสดีครับ", "สั้น", 0));
 
-                // 4. Server-side suggestedActions sanitization
+                // 4. Server-side suggestedActions & suggestedQuestions sanitization
                 assertNull(ReflectionTestUtils.invokeMethod(
                                 ChatbotController.class, "sanitizeSuggestedActions", null, true, 0, false));
                 List<String> actions = List.of("HINT", "NEXT_STEP", "EXPLAIN_SIMPLER");
@@ -1565,6 +1576,42 @@ class LearnZyFeatureTests {
                                 ChatbotController.class, "sanitizeSuggestedActions", actions, false, -3, false));
                 assertEquals(List.of("HINT", "NEXT_STEP", "EXPLAIN_SIMPLER"), ReflectionTestUtils.invokeMethod(
                                 ChatbotController.class, "sanitizeSuggestedActions", actions, false, 5, true));
+                assertEquals(List.of("ขอดูตัวอย่างคล้าย ๆ กันก่อน"), ReflectionTestUtils.invokeMethod(
+                                ChatbotController.class, "sanitizeSuggestedQuestions",
+                                List.of("ขอเฉลยเลยครับ", "ข้ามไป Step ถัดไปเลย", "ขอดูตัวอย่างคล้าย ๆ กันก่อน"), true));
+
+                // 5. filterReferencedSources: hide when uncited on general query; narrow to cited pages & cap <= 2 files, <= 3 pages
+                List<Map<String, Object>> sampleSources = List.of(
+                                Map.of("fileName", "physics.pdf", "pages", List.of(1, 2, 4, 7, 9)),
+                                Map.of("fileName", "extra.pdf", "pages", List.of(1, 3, 5, 8)),
+                                Map.of("fileName", "third.pdf", "pages", List.of(2, 6)));
+                @SuppressWarnings("unchecked")
+                List<Map<String, Object>> uncitedGeneral = (List<Map<String, Object>>) ReflectionTestUtils.invokeMethod(
+                                ChatbotController.class, "filterReferencedSources",
+                                sampleSources, "แรงเสียดทานสถิตคือแรงที่ต้านไม่ให้วัตถุเริ่มขยับ ลองนึกภาพตอนดันตู้ดูนะครับ",
+                                "แรงเสียดทานสถิตคืออะไร");
+                assertNotNull(uncitedGeneral);
+                assertTrue(uncitedGeneral.isEmpty());
+
+                @SuppressWarnings("unchecked")
+                List<Map<String, Object>> citedPageOnly = (List<Map<String, Object>>) ReflectionTestUtils.invokeMethod(
+                                ChatbotController.class, "filterReferencedSources",
+                                sampleSources, "อธิบายหลักการพื้นฐานแล้วนะครับ (เสริมจากเอกสารหน้า 4 ของครูมีรูปแรงตั้งฉากด้วย)",
+                                "แรงเสียดทานสถิตคืออะไร");
+                assertNotNull(citedPageOnly);
+                assertEquals(1, citedPageOnly.size());
+                assertEquals("physics.pdf", citedPageOnly.get(0).get("fileName"));
+                assertEquals(List.of(4), citedPageOnly.get(0).get("pages"));
+
+                @SuppressWarnings("unchecked")
+                List<Map<String, Object>> docOverviewCapped = (List<Map<String, Object>>) ReflectionTestUtils.invokeMethod(
+                                ChatbotController.class, "filterReferencedSources",
+                                sampleSources, "ภาพรวมบทเรียนจากสไลด์มี 3 หัวข้อหลักครับ",
+                                "สรุปเนื้อหาจากสไลด์วันนี้");
+                assertNotNull(docOverviewCapped);
+                assertEquals(2, docOverviewCapped.size());
+                assertEquals(List.of(1, 2, 4), docOverviewCapped.get(0).get("pages"));
+                assertEquals(List.of(1, 3, 5), docOverviewCapped.get(1).get("pages"));
         }
 
         @Test
