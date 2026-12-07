@@ -20,19 +20,27 @@ import th.ac.mju.itsci.learnzy.repository.StudentMaterialRequestRepository;
 import tools.jackson.databind.ObjectMapper;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 @Service
 public class MaterialIngestionService {
 
     public static final int MAX_PDF_PAGES = 150;
     private static final int MAX_PAGE_CHARS = 50_000;
+    private static final int CHUNK_MAX_CHARS = 1_200;
+    private static final int CHUNK_OVERLAP_CHARS = 200;
+    private static final int MIN_AVG_CHARS_PER_PAGE = 40;
+    private static final Pattern OCR_PAGE_PATTERN = Pattern.compile("(?i)\\[PAGE\\s+(\\d+)\\]");
 
     private final ClassroomRepository classroomRepository;
     private final CourseMaterialRepository materialRepository;
@@ -87,11 +95,97 @@ public class MaterialIngestionService {
         }
 
         if (fileBytes.length < 5
-                || !new String(fileBytes, 0, 5, java.nio.charset.StandardCharsets.US_ASCII).equals("%PDF-")) {
+                || !new String(fileBytes, 0, 5, StandardCharsets.US_ASCII).equals("%PDF-")) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "ไฟล์ที่เลือกไม่ใช่ PDF ที่ถูกต้อง");
         }
 
         // 1. Validate & extract text BEFORE uploading to Gemini so corrupt/huge PDFs never create orphan uploads.
+        PdfExtraction extraction = extractPdfPagesWithPdfBox(fileBytes);
+
+        // 2. Upload validated PDF to Gemini File API, OCR if scanned, & compute embeddings outside DB transaction.
+        String geminiFileUri = geminiService.uploadPdfToGemini(fileBytes, "LearnZy supporting material.pdf");
+        LocalDateTime uploadedTime = LocalDateTime.now();
+
+        List<CourseMaterial> savedChunks = extractAndBuildChunks(
+                classroom, originalFileName, extraction.totalPages(), extraction.pages(), geminiFileUri, uploadedTime);
+
+        CourseDocument sourceDocument = new CourseDocument();
+        sourceDocument.setClassroom(classroom);
+        sourceDocument.setPersona(null);
+        sourceDocument.setFileName(originalFileName);
+        sourceDocument.setFileData(fileBytes);
+        sourceDocument.setUploadedAt(uploadedTime);
+        transactionTemplate.executeWithoutResult(status -> {
+            CourseDocument persistedDoc = documentRepository.save(sourceDocument);
+            for (CourseMaterial chunk : savedChunks) {
+                chunk.setDocumentId(persistedDoc.getId());
+            }
+            materialRepository.saveAll(savedChunks);
+            faqCacheRepository.deleteByClassroomId(classroomId);
+        });
+        return savedChunks.size();
+    }
+
+    public ReindexResult reindexDocument(Long documentId, Long classroomId) {
+        CourseDocument doc = documentRepository.findWithClassroomById(documentId)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "ไม่พบเอกสาร"));
+        Classroom classroom = doc.getClassroom();
+        if (classroom == null || !classroom.getId().equals(classroomId)) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "ไม่มีสิทธิ์เข้าถึงเอกสารนี้");
+        }
+
+        byte[] fileBytes = doc.getFileData();
+        if (fileBytes == null || fileBytes.length < 5
+                || !new String(fileBytes, 0, 5, StandardCharsets.US_ASCII).equals("%PDF-")) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "ไฟล์เอกสารไม่ใช่ PDF ที่ถูกต้อง");
+        }
+
+        PdfExtraction extraction = extractPdfPagesWithPdfBox(fileBytes);
+        String originalFileName = (doc.getFileName() == null || doc.getFileName().isBlank())
+                ? "document.pdf" : doc.getFileName();
+
+        List<CourseMaterial> existingChunks = materialRepository.findByDocumentId(documentId);
+        LocalDateTime cutoff = LocalDateTime.now().minusHours(46);
+        CourseMaterial freshChunk = existingChunks.stream()
+                .filter(m -> m.getGeminiFileUri() != null && !m.getGeminiFileUri().isBlank()
+                        && m.getFileUploadedAt() != null && m.getFileUploadedAt().isAfter(cutoff))
+                .findFirst()
+                .orElse(null);
+
+        String geminiFileUri;
+        LocalDateTime uploadedTime;
+        if (freshChunk != null) {
+            geminiFileUri = freshChunk.getGeminiFileUri();
+            uploadedTime = freshChunk.getFileUploadedAt();
+        } else {
+            geminiFileUri = geminiService.uploadPdfToGemini(fileBytes, "LearnZy supporting material.pdf");
+            uploadedTime = LocalDateTime.now();
+        }
+
+        List<CourseMaterial> newChunks = extractAndBuildChunks(
+                classroom, originalFileName, extraction.totalPages(), extraction.pages(), geminiFileUri, uploadedTime);
+
+        transactionTemplate.executeWithoutResult(status -> {
+            if (!existingChunks.isEmpty()) {
+                materialRepository.deleteByDocumentId(documentId);
+            } else if (doc.getFileName() != null) {
+                materialRepository.deleteByClassroomIdAndFileNameAndDocumentIdIsNull(classroomId, doc.getFileName());
+            }
+            materialRepository.flush();
+            for (CourseMaterial chunk : newChunks) {
+                chunk.setDocumentId(documentId);
+            }
+            materialRepository.saveAll(newChunks);
+            faqCacheRepository.deleteByClassroomId(classroomId);
+        });
+
+        int vectorCount = (int) newChunks.stream()
+                .filter(c -> c.getEmbeddingJson() != null && !c.getEmbeddingJson().isBlank())
+                .count();
+        return new ReindexResult(documentId, originalFileName, newChunks.size(), vectorCount);
+    }
+
+    private PdfExtraction extractPdfPagesWithPdfBox(byte[] fileBytes) {
         List<PageChunk> extractedPages = new ArrayList<>();
         int totalPages;
         try (PDDocument document = Loader.loadPDF(fileBytes)) {
@@ -121,27 +215,47 @@ public class MaterialIngestionService {
             throw new ResponseStatusException(
                     HttpStatus.BAD_REQUEST, "ไฟล์ PDF เสียหายหรือรูปแบบไม่ถูกต้อง: " + e.getMessage());
         }
+        return new PdfExtraction(totalPages, extractedPages);
+    }
 
-        // 2. Upload validated PDF to Gemini File API & compute embeddings outside DB transaction.
-        String geminiFileUri = geminiService.uploadPdfToGemini(fileBytes, "LearnZy supporting material.pdf");
-        LocalDateTime uploadedTime = LocalDateTime.now();
+    List<CourseMaterial> extractAndBuildChunks(
+            Classroom classroom,
+            String originalFileName,
+            int totalPages,
+            List<PageChunk> pdfBoxPages,
+            String geminiFileUri,
+            LocalDateTime uploadedTime) {
+        List<PageChunk> effectivePages = pdfBoxPages == null ? List.of() : pdfBoxPages;
+        int totalChars = effectivePages.stream().mapToInt(p -> p.text().length()).sum();
+        boolean sparseText = effectivePages.isEmpty() || (totalChars / Math.max(1, totalPages)) < MIN_AVG_CHARS_PER_PAGE;
+        if (sparseText && geminiFileUri != null && !geminiFileUri.isBlank()) {
+            String ocrText = geminiService.extractScannedPdfText(geminiFileUri, originalFileName);
+            if (ocrText != null && !ocrText.isBlank()) {
+                List<PageChunk> ocrPages = parseOcrPages(ocrText, totalPages);
+                if (!ocrPages.isEmpty()) {
+                    effectivePages = ocrPages;
+                }
+            }
+        }
 
         List<CourseMaterial> savedChunks = new ArrayList<>();
-        for (PageChunk pageChunk : extractedPages) {
-            String textForEmbedding = "ไฟล์: " + originalFileName + " หน้า " + pageChunk.pageNumber() + "\n" + pageChunk.text();
-            List<Double> vector = geminiService.generateEmbedding(textForEmbedding);
-            String embeddingJson = !vector.isEmpty() ? objectMapper.writeValueAsString(vector) : null;
+        for (PageChunk pageChunk : effectivePages) {
+            for (String chunkText : splitIntoOverlappingChunks(pageChunk.text(), CHUNK_MAX_CHARS, CHUNK_OVERLAP_CHARS)) {
+                String textForEmbedding = "ไฟล์: " + originalFileName + " หน้า " + pageChunk.pageNumber() + "\n" + chunkText;
+                List<Double> vector = geminiService.generateDocumentEmbedding(textForEmbedding, originalFileName);
+                String embeddingJson = (vector != null && !vector.isEmpty()) ? objectMapper.writeValueAsString(vector) : null;
 
-            CourseMaterial material = new CourseMaterial();
-            material.setClassroom(classroom);
-            material.setPersona(null);
-            material.setFileName(originalFileName);
-            material.setPageNumber(pageChunk.pageNumber());
-            material.setContentChunk(pageChunk.text());
-            material.setGeminiFileUri(geminiFileUri);
-            material.setFileUploadedAt(uploadedTime);
-            material.setEmbeddingJson(embeddingJson);
-            savedChunks.add(material);
+                CourseMaterial material = new CourseMaterial();
+                material.setClassroom(classroom);
+                material.setPersona(null);
+                material.setFileName(originalFileName);
+                material.setPageNumber(pageChunk.pageNumber());
+                material.setContentChunk(chunkText);
+                material.setGeminiFileUri(geminiFileUri);
+                material.setFileUploadedAt(uploadedTime);
+                material.setEmbeddingJson(embeddingJson);
+                savedChunks.add(material);
+            }
         }
 
         if (savedChunks.isEmpty() && totalPages > 0) {
@@ -155,21 +269,126 @@ public class MaterialIngestionService {
             imageOnlyMaterial.setFileUploadedAt(uploadedTime);
             savedChunks.add(imageOnlyMaterial);
         }
+        return savedChunks;
+    }
 
-        CourseDocument sourceDocument = new CourseDocument();
-        sourceDocument.setClassroom(classroom);
-        sourceDocument.setPersona(null);
-        sourceDocument.setFileName(originalFileName);
-        sourceDocument.setFileData(fileBytes);
-        sourceDocument.setUploadedAt(uploadedTime);
-        transactionTemplate.executeWithoutResult(status -> {
-            CourseDocument persistedDoc = documentRepository.save(sourceDocument);
-            for (CourseMaterial chunk : savedChunks) {
-                chunk.setDocumentId(persistedDoc.getId());
+    static List<String> splitIntoOverlappingChunks(String pageText, int maxChunkChars, int overlapChars) {
+        if (pageText == null || pageText.isBlank()) {
+            return List.of();
+        }
+        String trimmed = pageText.trim();
+        int safeMax = Math.max(1, maxChunkChars);
+        int safeOverlap = Math.max(0, Math.min(overlapChars, safeMax - 1));
+        if (trimmed.length() <= safeMax + safeOverlap) {
+            return List.of(trimmed);
+        }
+
+        List<String> chunks = new ArrayList<>();
+        int len = trimmed.length();
+        int start = 0;
+        while (start < len) {
+            if (len - start <= safeMax + safeOverlap) {
+                String tail = trimmed.substring(start).trim();
+                if (!tail.isEmpty()) {
+                    chunks.add(tail);
+                }
+                break;
             }
-            materialRepository.saveAll(savedChunks);
-        });
-        return savedChunks.size();
+            int hardEnd = Math.min(len, start + safeMax);
+            int end = findSplitBoundary(trimmed, start, hardEnd);
+            String piece = trimmed.substring(start, end).trim();
+            if (!piece.isEmpty()) {
+                chunks.add(piece);
+            }
+            if (end >= len) {
+                break;
+            }
+            int rawNextStart = Math.max(0, end - safeOverlap);
+            int nextStart = rawNextStart;
+            if (rawNextStart > start && rawNextStart < end) {
+                int ws = findNextTokenStart(trimmed, rawNextStart, end);
+                if (ws > start && ws < end) {
+                    nextStart = ws;
+                }
+            }
+            if (nextStart <= start) {
+                nextStart = Math.min(len, start + Math.max(1, safeMax - safeOverlap));
+            }
+            start = nextStart;
+        }
+        return chunks;
+    }
+
+    private static int findSplitBoundary(String text, int start, int hardEnd) {
+        int minBoundary = start + Math.max(1, (hardEnd - start) / 2);
+        int doubleNewline = text.lastIndexOf("\n\n", hardEnd);
+        if (doubleNewline >= minBoundary) {
+            return doubleNewline;
+        }
+        int newline = text.lastIndexOf('\n', hardEnd);
+        if (newline >= minBoundary) {
+            return newline;
+        }
+        for (int i = hardEnd; i >= minBoundary; i--) {
+            if (i < text.length() && Character.isWhitespace(text.charAt(i))) {
+                return i;
+            }
+        }
+        return hardEnd;
+    }
+
+    private static int findNextTokenStart(String text, int from, int limit) {
+        for (int i = from; i < limit; i++) {
+            if (Character.isWhitespace(text.charAt(i))) {
+                int next = i + 1;
+                while (next < limit && Character.isWhitespace(text.charAt(next))) {
+                    next++;
+                }
+                return next;
+            }
+        }
+        return from;
+    }
+
+    static List<PageChunk> parseOcrPages(String ocrText, int totalPages) {
+        if (ocrText == null || ocrText.isBlank()) {
+            return List.of();
+        }
+        Matcher matcher = OCR_PAGE_PATTERN.matcher(ocrText);
+        List<int[]> markers = new ArrayList<>();
+        while (matcher.find()) {
+            int pageNum = 1;
+            try {
+                pageNum = Math.max(1, Integer.parseInt(matcher.group(1)));
+            } catch (NumberFormatException ignored) {
+            }
+            if (totalPages > 0) {
+                pageNum = Math.min(pageNum, totalPages);
+            }
+            markers.add(new int[]{matcher.start(), matcher.end(), pageNum});
+        }
+        if (markers.isEmpty()) {
+            String trimmed = ocrText.trim();
+            if (trimmed.length() > MAX_PAGE_CHARS) {
+                trimmed = trimmed.substring(0, MAX_PAGE_CHARS);
+            }
+            return List.of(new PageChunk(1, trimmed));
+        }
+
+        List<PageChunk> pages = new ArrayList<>();
+        for (int i = 0; i < markers.size(); i++) {
+            int contentStart = markers.get(i)[1];
+            int contentEnd = (i + 1 < markers.size()) ? markers.get(i + 1)[0] : ocrText.length();
+            String text = ocrText.substring(contentStart, contentEnd).trim();
+            if (!text.isEmpty()) {
+                if (text.length() > MAX_PAGE_CHARS) {
+                    text = text.substring(0, MAX_PAGE_CHARS);
+                }
+                pages.add(new PageChunk(markers.get(i)[2], text));
+            }
+        }
+        pages.sort(Comparator.comparingInt(PageChunk::pageNumber));
+        return pages;
     }
 
     @Transactional
@@ -260,5 +479,7 @@ public class MaterialIngestionService {
         }
     }
 
-    private record PageChunk(int pageNumber, String text) {}
+    record PageChunk(int pageNumber, String text) {}
+    public record ReindexResult(Long documentId, String fileName, int chunkCount, int vectorCount) {}
+    private record PdfExtraction(int totalPages, List<PageChunk> pages) {}
 }

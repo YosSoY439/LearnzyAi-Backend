@@ -32,6 +32,7 @@ import th.ac.mju.itsci.learnzy.service.MaterialIngestionService;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -61,7 +62,7 @@ public class TeacherMaterialController {
 
     @GetMapping
     @Transactional(readOnly = true)
-    public List<DocumentView> list(
+    public List<Map<String, Object>> list(
             @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authHeader,
             @RequestParam(name = "classroomId") Long classroomId) {
         UserAccount caller = authService.requireUser(authHeader, "TEACHER", "ADMIN");
@@ -69,8 +70,34 @@ public class TeacherMaterialController {
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "ไม่พบรายวิชา"));
         authService.verifyClassroomAccess(caller, classroom);
 
+        Map<Long, int[]> countsByDocId = new HashMap<>();
+        Map<String, int[]> legacyCountsByFileName = new HashMap<>();
+        for (CourseMaterial chunk : materialRepository.findByClassroomId(classroomId)) {
+            boolean hasVector = chunk.getEmbeddingJson() != null && !chunk.getEmbeddingJson().isBlank();
+            if (chunk.getDocumentId() != null) {
+                int[] counts = countsByDocId.computeIfAbsent(chunk.getDocumentId(), k -> new int[2]);
+                counts[0]++;
+                if (hasVector) counts[1]++;
+            } else if (chunk.getFileName() != null) {
+                int[] counts = legacyCountsByFileName.computeIfAbsent(chunk.getFileName(), k -> new int[2]);
+                counts[0]++;
+                if (hasVector) counts[1]++;
+            }
+        }
+
         return documentRepository.findMetaByClassroomIdOrderByUploadedAtDesc(classroomId).stream()
-                .map(document -> new DocumentView(document.getId(), document.getFileName(), document.getUploadedAt()))
+                .map(document -> {
+                    int[] counts = countsByDocId.getOrDefault(
+                            document.getId(),
+                            legacyCountsByFileName.getOrDefault(document.getFileName(), new int[2]));
+                    Map<String, Object> item = new LinkedHashMap<>();
+                    item.put("id", document.getId());
+                    item.put("fileName", document.getFileName());
+                    item.put("uploadedAt", document.getUploadedAt());
+                    item.put("chunkCount", counts[0]);
+                    item.put("vectorCount", counts[1]);
+                    return item;
+                })
                 .toList();
     }
 
@@ -166,6 +193,24 @@ public class TeacherMaterialController {
         result.put("fileName", file.getOriginalFilename() == null ? "เอกสาร.pdf" : file.getOriginalFilename());
         result.put("pagesRead", pagesRead);
         return ResponseEntity.ok(result);
+    }
+
+    // Kept non-transactional so Gemini File API, OCR, and Embedding HTTP calls do not hold DB connections open.
+    @PostMapping("/{documentId}/reindex")
+    public ResponseEntity<Map<String, Object>> reindex(
+            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authHeader,
+            @PathVariable("documentId") Long documentId) {
+        UserAccount caller = authService.requireUser(authHeader, "TEACHER", "ADMIN");
+        CourseDocumentRepository.DocumentAccessMeta meta = requireAccessMeta(caller, documentId);
+        MaterialIngestionService.ReindexResult result =
+                materialIngestionService.reindexDocument(documentId, meta.getClassroomId());
+
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("documentId", result.documentId());
+        body.put("fileName", result.fileName());
+        body.put("chunkCount", result.chunkCount());
+        body.put("vectorCount", result.vectorCount());
+        return ResponseEntity.ok(body);
     }
 
     @DeleteMapping("/{documentId}")

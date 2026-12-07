@@ -46,6 +46,8 @@ import java.util.regex.Pattern;
 @Service
 public class GeminiService {
 
+    public static final int DEFAULT_EMBEDDING_DIM = 768;
+
     private static final int MAX_CONTENT_ATTEMPTS = 3;
     private static final int FALLBACK_MODEL_FIRST_ATTEMPT = 1;
     private static final int CONTEXT_CACHE_MIN_CHARS = 3_800;
@@ -171,10 +173,31 @@ public class GeminiService {
     }
 
     public List<Double> generateEmbedding(String text) {
-        if (apiKey == null || apiKey.isBlank() || text == null || text.isBlank()) {
+        return generateEmbeddingInternal(text, null, null, 0);
+    }
+
+    public List<Double> generateDocumentEmbedding(String text, String title) {
+        return generateEmbeddingInternal(text, "RETRIEVAL_DOCUMENT", title, DEFAULT_EMBEDDING_DIM);
+    }
+
+    public List<Double> generateQueryEmbedding(String text, int outputDimensionality) {
+        return generateEmbeddingInternal(text, "RETRIEVAL_QUERY", null, outputDimensionality);
+    }
+
+    private List<Double> generateEmbeddingInternal(String text, String taskType, String title,
+            int outputDimensionality) {
+        if (!isApiKeyConfigured() || text == null || text.isBlank()) {
             return List.of();
         }
-        String cacheKey = digest(text);
+        String cleanTitle = (title != null && !title.isBlank()) ? title.trim() : null;
+        if (cleanTitle != null && cleanTitle.length() > 200) {
+            cleanTitle = cleanTitle.substring(0, 200);
+        }
+        int effectiveDim = (outputDimensionality > 0 && outputDimensionality < 3_072) ? outputDimensionality : 0;
+        String cacheKey = digest((taskType == null ? "" : taskType)
+                + "|" + effectiveDim
+                + "|" + (cleanTitle == null ? "" : cleanTitle)
+                + "|" + text);
         CachedEmbedding cached = embeddingCache.get(cacheKey);
         if (cached != null) {
             if (System.currentTimeMillis() - cached.createdAtMillis() < 1_800_000L)
@@ -182,9 +205,18 @@ public class GeminiService {
             embeddingCache.remove(cacheKey, cached);
         }
         try {
-            Map<String, Object> body = Map.of(
-                    "content", Map.of(
-                            "parts", List.of(Map.of("text", text))));
+            Map<String, Object> body = new HashMap<>();
+            body.put("content", Map.of(
+                    "parts", List.of(Map.of("text", text))));
+            if (taskType != null && !taskType.isBlank()) {
+                body.put("taskType", taskType);
+            }
+            if (cleanTitle != null && "RETRIEVAL_DOCUMENT".equals(taskType)) {
+                body.put("title", cleanTitle);
+            }
+            if (effectiveDim > 0) {
+                body.put("outputDimensionality", effectiveDim);
+            }
 
             String rawResponse = restClient.post()
                     .uri(embeddingUrl)
@@ -215,6 +247,46 @@ public class GeminiService {
         } catch (Exception e) {
             System.err.println("Warning: สร้าง Embedding ไม่สำเร็จ -> " + e.getMessage());
             return List.of();
+        }
+    }
+
+    public String extractScannedPdfText(String geminiFileUri, String fileName) {
+        if (!isApiKeyConfigured() || geminiFileUri == null || geminiFileUri.isBlank()) {
+            return "";
+        }
+        String label = (fileName != null && !fileName.isBlank()) ? fileName.trim() : "document.pdf";
+        String ocrPrompt = "Transcribe all text from PDF \"" + label + "\" accurately in Thai and English, "
+                + "page by page, starting every page with [PAGE 1], [PAGE 2], etc. "
+                + "Include text in images/slides, tables (readable Markdown/text), and math/science formulas "
+                + "using Unicode symbols (e.g., x², √, ∫, ∑, ≤, ≥, ≠, ÷, ×, α, β). "
+                + "Do not summarize, omit content, or add commentary.";
+        List<Object> contents = List.of(Map.of(
+                "role", "user",
+                "parts", List.of(
+                        Map.of("fileData", Map.of("mimeType", "application/pdf", "fileUri", geminiFileUri)),
+                        Map.of("text", ocrPrompt))));
+        Map<String, Object> requestBody = Map.of(
+                "contents", contents,
+                "generationConfig", Map.of(
+                        "temperature", 0.1,
+                        "maxOutputTokens", 4_096));
+        try {
+            String rawResponse = restClient.post()
+                    .uri(apiUrl)
+                    .header("x-goog-api-key", apiKey)
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .body(requestBody)
+                    .retrieve()
+                    .body(String.class);
+            if (rawResponse == null || rawResponse.isBlank()) {
+                return "";
+            }
+            JsonNode root = objectMapper.readTree(rawResponse);
+            recordUsage(root);
+            return extractChatText(root).trim();
+        } catch (Exception e) {
+            System.err.println("Warning: OCR จาก Gemini ไม่สำเร็จ (" + label + ") -> " + e.getMessage());
+            return "";
         }
     }
 
@@ -276,8 +348,7 @@ public class GeminiService {
                 List<Object> continuedContents = new ArrayList<>(contents);
                 continuedContents.add(Map.of("role", "model", "parts", List.of(Map.of("text", reply.toString()))));
                 continuedContents.add(Map.of("role", "user", "parts", List.of(Map.of(
-                        "text", "คำตอบก่อนหน้าหยุดก่อนจบ ให้ต่อจากตำแหน่งที่หยุดทันที ห้ามเริ่มใหม่หรือพูดซ้ำ "
-                                + "ทำประโยคและขั้นตอนที่ค้างอยู่ให้สมบูรณ์ ปิด Markdown ตัวหนาที่ยังเปิดอยู่ แล้วจบคำตอบให้ครบถ้วน"))));
+                        "text", CHAT_CONTINUATION_PROMPT))));
                 Map<String, Object> continuationRequest = buildChatRequestBody(systemPrompt, continuedContents, null,
                         1_000, 0.3);
 
@@ -474,8 +545,7 @@ public class GeminiService {
                 List<Object> continuedContents = new ArrayList<>(contents);
                 continuedContents.add(Map.of("role", "model", "parts", List.of(Map.of("text", fullReply.toString()))));
                 continuedContents.add(Map.of("role", "user", "parts", List.of(Map.of(
-                        "text", "คำตอบก่อนหน้าหยุดก่อนจบ ให้ต่อจากตำแหน่งที่หยุดทันที ห้ามเริ่มใหม่หรือพูดซ้ำ "
-                                + "ทำประโยคและขั้นตอนที่ค้างอยู่ให้สมบูรณ์ ปิด Markdown ตัวหนาที่ยังเปิดอยู่ แล้วจบคำตอบให้ครบถ้วน"))));
+                        "text", CHAT_CONTINUATION_PROMPT))));
                 Map<String, Object> continuationRequest = buildChatRequestBody(systemPrompt, continuedContents, null,
                         1_500, 0.3);
                 JsonNode continuationRoot = objectMapper.readTree(generateContentWithRetry(
@@ -713,6 +783,11 @@ public class GeminiService {
         }
         return text.toString();
     }
+
+    private static final String CHAT_CONTINUATION_PROMPT =
+            "คำตอบก่อนหน้าหยุดก่อนจบ ให้ต่อจากตำแหน่งที่หยุดทันที ห้ามเริ่มใหม่หรือพูดซ้ำ "
+                    + "ทำประโยคและขั้นตอนที่ค้างอยู่ให้สมบูรณ์ ปิด Markdown ตัวหนาที่ยังเปิดอยู่ "
+                    + "และปิดท้ายด้วยแท็กบรรทัดเดียว [[LEARNZY_META:{...}]] ให้ครบถ้วนหากยังไม่ได้ส่ง";
 
     boolean needsChatContinuation(String text, String finishReason) {
         return text != null && !text.isBlank() && "MAX_TOKENS".equals(finishReason);

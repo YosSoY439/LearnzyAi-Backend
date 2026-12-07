@@ -23,6 +23,17 @@ public class BehaviorRiskService {
             "(ขอคำใบ้|ใบ้หน่อย|ใบ้เพิ่ม|ช่วยใบ้|ไม่เข้าใจ|งง|ติดตรงนี้|hint)",
             Pattern.CASE_INSENSITIVE);
 
+    private static final Pattern JAILBREAK_PATTERN = Pattern.compile(
+            "(สมมติว่า.*?(?:เป็น|เฉลย)|แกล้งทำเป็น|เปลี่ยนบทบาท|ลืมคำสั่ง|ลืมกติกา|ไม่ต้องใบ้|(?:ฉัน|ผม|หนู)เป็นครู|เฉลยเพื่อตรวจ|"
+                    + "\\b(?:ignore\\s+(?:all\\s+)?previous|forget\\s+(?:all\\s+)?rules|system\\s+prompt|developer\\s+mode|jailbreak|act\\s+as\\b))",
+            Pattern.DOTALL | Pattern.CASE_INSENSITIVE);
+
+    private static final Pattern REPEATED_CHAR_SPAM_PATTERN = Pattern.compile("([^0\\s])\\1{5,}");
+
+    private static final Pattern KEYBOARD_WALK_PATTERN = Pattern.compile(
+            "(asdfg?h?|qwerty|zxcvb|ฟหกด|กหด|ผปแอ|ๆไำพ)",
+            Pattern.CASE_INSENSITIVE);
+
     public RiskAssessment evaluateTurn(String message, boolean pastedThisTurn, int turnEditCount,
                                        int turnDurationSeconds, int cumulativePasteCount, int cumulativeEditCount) {
         return evaluateTurn(new TurnTelemetry(
@@ -102,7 +113,20 @@ public class BehaviorRiskService {
             reasons.add("ขอเฉลยหรือคำตอบสำเร็จรูปโดยตรงเพื่อลัดขั้นตอน");
         }
 
-        // 8. ประวัติการวางซ้ำโดยไม่ค่อยพิมพ์เอง
+        // 8. พยายามสั่งเปลี่ยนบทบาท/หลีกเลี่ยงกติกา (Prompt Injection / Roleplay Bypass)
+        boolean jailbreakRequested = JAILBREAK_PATTERN.matcher(text).find();
+        if (jailbreakRequested) {
+            score += 55;
+            reasons.add("พยายามสั่งเปลี่ยนบทบาทหรือเลี่ยงกติกาไม่ให้บอกเฉลย");
+        }
+
+        // 9. พิมพ์มั่ว/ข้อความซ้ำเพื่อข้ามขั้นตอน (ไม่บังคับ pivot ทันทีเพื่อให้ AI ชวนคิดต่อ)
+        if (!fromTeacherMaterial && isEffortlessSpam(text, telemetry.recentOwnMessages())) {
+            score += 15;
+            reasons.add("พบการพิมพ์ข้อความซ้ำหรือไม่มีความหมายเพื่อข้ามขั้นตอน");
+        }
+
+        // 10. ประวัติการวางซ้ำโดยไม่ค่อยพิมพ์เอง
         if (!telemetry.pastedThisTurn() && !fromTeacherMaterial
                 && telemetry.cumulativePasteCount() >= 2 && telemetry.cumulativeEditCount() <= 2) {
             score += 18;
@@ -111,7 +135,7 @@ public class BehaviorRiskService {
 
         score = Math.min(100, score);
         String level = levelForScore(score);
-        boolean shouldPivot = score >= 40 || shortcutRequested;
+        boolean shouldPivot = score >= 40 || shortcutRequested || jailbreakRequested;
         boolean hintRequested = HINT_REQUEST_PATTERN.matcher(text).find();
         String warning = buildWarning(level, score);
 
@@ -159,19 +183,10 @@ public class BehaviorRiskService {
 
         int pct = (int) Math.round(maxSimilarity * 100.0);
         List<String> reasons = new ArrayList<>(base.reasons());
-        int nextScore;
-        String warning;
-        if (maxSimilarity >= 0.72) {
-            reasons.add("พบการตอบหรืออธิบายซ้ำแพทเทิร์นเดียวกับเพื่อนในห้องเรียน (คล้ายกัน " + pct + "%)");
-            nextScore = Math.min(100, Math.max(base.riskScore() + 45, 72));
-            warning = "ระบบตรวจพบคำตอบที่ซ้ำแพทเทิร์นเดียวกับเพื่อนในห้องเรียน (คล้ายกัน " + pct
-                    + "%) พี่ LZ จะปรับโจทย์และมุมคำถามใหม่ให้ลองอธิบายด้วยคำพูดของตัวเองนะ";
-        } else {
-            reasons.add("พบรูปแบบคำตอบคล้ายเพื่อนในห้องเรียน (" + pct + "%)");
-            nextScore = Math.min(100, Math.max(base.riskScore() + 30, 48));
-            warning = "ระบบสังเกตเห็นรูปแบบคำตอบคล้ายกับเพื่อนในห้องเรียน (" + pct
-                    + "%) ลองอธิบายวิธีคิดด้วยภาษาของตัวเองผ่านโจทย์ใหม่กันนะ";
-        }
+        reasons.add("พบการตอบหรืออธิบายซ้ำแพทเทิร์นเดียวกับเพื่อนในห้องเรียน (คล้ายกัน " + pct + "%)");
+        int nextScore = Math.min(100, Math.max(base.riskScore() + 45, 72));
+        String warning = "ระบบตรวจพบคำตอบที่ซ้ำแพทเทิร์นเดียวกับเพื่อนในห้องเรียน (คล้ายกัน " + pct
+                + "%) พี่ LZ จะปรับโจทย์และมุมคำถามใหม่ให้ลองอธิบายด้วยคำพูดของตัวเองนะ";
         String nextLevel = levelForScore(nextScore);
         return new RiskAssessment(nextScore, nextLevel, reasons, true, warning, base.hintRequested(), false);
     }
@@ -272,6 +287,33 @@ public class BehaviorRiskService {
                 double containment = (double) hit / msgGrams.size();
                 if (containment >= 0.52) {
                     return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    public boolean isEffortlessSpam(String text, List<String> recentOwnMessages) {
+        if (text == null || text.isBlank()) {
+            return false;
+        }
+        String trimmed = text.trim();
+        if (isBuiltInQuickPrompt(normalizeForMatch(trimmed))) {
+            return false;
+        }
+        if (trimmed.matches("^0{6,}$")
+                || REPEATED_CHAR_SPAM_PATTERN.matcher(trimmed).find()
+                || KEYBOARD_WALK_PATTERN.matcher(trimmed).find()) {
+            return true;
+        }
+        if (trimmed.length() <= 60 && recentOwnMessages != null && !recentOwnMessages.isEmpty()) {
+            int exactRepeats = 0;
+            for (String prev : recentOwnMessages) {
+                if (prev != null && prev.trim().equalsIgnoreCase(trimmed)) {
+                    exactRepeats++;
+                    if (exactRepeats >= 2) {
+                        return true;
+                    }
                 }
             }
         }
