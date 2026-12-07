@@ -405,6 +405,81 @@ class LearnZySecurityAndCoreUnitTests {
         assertEquals(1, quiz.correctIndex());
     }
 
+    @Test
+    void chatbotSupportsQuickCheckActionAndInjectsMiniQuizCadenceAndHighlightPrompt() {
+        ClassroomRepository classroomRepo = mock(ClassroomRepository.class);
+        ClassroomStudentRepository enrollmentRepo = mock(ClassroomStudentRepository.class);
+        TutorChatMessageRepository chatRepo = mock(TutorChatMessageRepository.class);
+        AuthService authService = mock(AuthService.class);
+
+        Classroom room = new Classroom();
+        room.setId(77L);
+        room.setSubjectName("ฟิสิกส์");
+        room.setGradeLevel("ม.5");
+        room.setScaffoldingLevel(2);
+        when(classroomRepo.findById(77L)).thenReturn(Optional.of(room));
+        when(enrollmentRepo.existsByClassroomIdAndStudentId(77L, 50L)).thenReturn(true);
+        when(authService.findTeacherDisplayNameByUserId(any())).thenReturn("ครูฟิสิกส์");
+
+        ChatbotController controller = new ChatbotController(
+                classroomRepo,
+                enrollmentRepo,
+                mock(CourseMaterialRepository.class),
+                mock(GeminiService.class),
+                mock(MaterialIngestionService.class),
+                mock(AiPersonaRepository.class),
+                mock(FaqCacheEntryRepository.class),
+                chatRepo,
+                mock(StudentActivityRepository.class),
+                mock(StudentGoalItemRepository.class),
+                new BehaviorRiskService(),
+                new RateLimitService(),
+                authService,
+                objectMapper);
+
+        // 1. VALID_SUGGESTED_ACTIONS accepts QUICK_CHECK in LEARNZY_META
+        String raw = "เข้าใจหลักการ **แรงเสียดทานสถิต** แล้วครับ\n[[LEARNZY_META:{\"topic\":\"แรง\",\"masteryDelta\":0,\"quickQuiz\":null,\"suggestedActions\":[\"QUICK_CHECK\",\"PRACTICE_PROBLEM\"],\"suggestedQuestions\":[]}]]";
+        Object parsed = ReflectionTestUtils.invokeMethod(controller, "extractAndStripMeta", raw);
+        assertNotNull(parsed);
+        assertEquals(List.of("QUICK_CHECK", "PRACTICE_PROBLEM"),
+                ReflectionTestUtils.invokeMethod(parsed, "suggestedActions"));
+
+        // 2. prepareChat injects explicit mini-quiz directive & **...** highlight guidance
+        UserAccount student = user(50L, "STUDENT", "โรงเรียน ก");
+        student.setDisplayName("น้องพลอย");
+        when(chatRepo.findTop60ByStudentIdAndClassroomIdOrderByCreatedAtDesc(50L, 77L))
+                .thenReturn(List.of());
+        when(chatRepo.findTop120ByClassroomIdAndRoleAndCreatedAtAfterOrderByCreatedAtDesc(any(), any(), any()))
+                .thenReturn(List.of());
+
+        ChatbotController.ChatRequest quizReq = new ChatbotController.ChatRequest(
+                List.of(new ChatbotController.ChatTurn("user", "ขอควิซเล็ก ๆ ทวนความเข้าใจเรื่องที่กำลังเรียน 1 ข้อหน่อยครับ")),
+                77L, "", "น้องพลอย", "ม.5", 20, false, 0, 5, 5, 0, 0, 0, 5, null, "NORMAL", 0, 0, false);
+        Object preparedQuiz = ReflectionTestUtils.invokeMethod(controller, "prepareChat", student, quizReq);
+        assertNotNull(preparedQuiz);
+        String quizPrompt = ReflectionTestUtils.invokeMethod(preparedQuiz, "systemPrompt");
+        assertNotNull(quizPrompt);
+        assertTrue(quizPrompt.contains("ต้องส่งการ์ด quickQuiz"));
+        assertTrue(quizPrompt.contains("QUICK_CHECK"));
+        assertTrue(quizPrompt.contains("แถบสีปากกาเน้นข้อความ"));
+
+        // 3. Back-to-back quickQuiz is suppressed when prior assistant turn already had a quiz
+        th.ac.mju.itsci.learnzy.entity.TutorChatMessage priorQuizMsg = new th.ac.mju.itsci.learnzy.entity.TutorChatMessage();
+        priorQuizMsg.setRole("assistant");
+        priorQuizMsg.setContent("ลองเลือกดูนะครับ\n\n**คำถามเช็กความเข้าใจ:** ข้อใดถูกต้อง\n- ก. 1\n- ข. 2");
+        when(chatRepo.findTop60ByStudentIdAndClassroomIdOrderByCreatedAtDesc(50L, 77L))
+                .thenReturn(List.of(priorQuizMsg));
+
+        ChatbotController.ChatRequest followUpReq = new ChatbotController.ChatRequest(
+                List.of(new ChatbotController.ChatTurn("user", "ตอบ: ก. 1")),
+                77L, "", "น้องพลอย", "ม.5", 25, false, 0, 5, 5, 0, 0, 0, 5, null, "NORMAL", 0, 0, true);
+        Object preparedFollowUp = ReflectionTestUtils.invokeMethod(controller, "prepareChat", student, followUpReq);
+        assertNotNull(preparedFollowUp);
+        String followUpPrompt = ReflectionTestUtils.invokeMethod(preparedFollowUp, "systemPrompt");
+        assertNotNull(followUpPrompt);
+        assertTrue(followUpPrompt.contains("รอบนี้ต้องใส่ quickQuiz: null เสมอ"));
+    }
+
     // --- 7. GeminiService ---
 
     @Test
@@ -628,6 +703,9 @@ class LearnZySecurityAndCoreUnitTests {
         assertTrue(controller.isPureExplanationOrHintRequest("เรื่องนี้เอาไปใช้ในชีวิตจริงยังไง?"));
         assertTrue(controller.isPureExplanationOrHintRequest("จุดไหนที่คนมักสับสนบ่อยสุด?"));
         assertTrue(controller.isPureExplanationOrHintRequest("สรุปสั้น ๆ 3 บรรทัด"));
+        assertTrue(controller.isPureExplanationOrHintRequest("ขอควิซเล็ก ๆ ทวนความเข้าใจเรื่องที่กำลังเรียน 1 ข้อหน่อยครับ"));
+        assertTrue(controller.isPureExplanationOrHintRequest("ช่วยเช็กความเข้าใจเรื่องนี้หน่อยครับ"));
+        assertFalse(controller.isPureExplanationOrHintRequest("ตอบ: ก. แรงเสียดทานสถิต"));
 
         // Tiny symbol/option paste (< 12 chars) is not flagged as cheating; longer paste still is
         BehaviorRiskService riskService = new BehaviorRiskService();

@@ -72,6 +72,9 @@ public class ChatbotController {
             "(?i)(สไลด์|เอกสาร|ไฟล์|ชีท|pdf|หน้า\\s*\\d|ข้อ\\s*[A-Za-z0-9])");
     private static final Pattern SIMPLE_GREETING_ACK_PATTERN = Pattern.compile(
             "(?i)^(?:สวัสดี|หวัดดี|ดี|โอเค|ok|okay|ครับ|ค่ะ|จ้า|ขอบคุณ|เข้าใจแล้ว|รับทราบ|ไปต่อ|เริ่มเลย|พร้อมแล้ว|hi|hello)[!?.\\sครับค่ะนะคะจ้า]*$");
+    private static final Pattern QUICK_QUIZ_CUE_PATTERN = Pattern.compile(
+            "(?i)(?:ทวนความเข้าใจ|เช็กความเข้าใจ|เช็คความเข้าใจ|ควิซ|ทดสอบความเข้าใจ|quiz|ข้อสอบสั้น)");
+    private static final String QUIZ_SUMMARY_MARKER = "**คำถามเช็กความเข้าใจ:**";
     private static final Pattern FENCED_META_BLOCK_PATTERN = Pattern.compile(
             "(?s)```(?:[a-zA-Z0-9_-]+)?\\s*(\\[{1,2}LEARNZY_META:.*?)\\s*```(?=\\s|$)");
     private static final Pattern FENCED_META_TRUNCATED_PATTERN = Pattern.compile(
@@ -601,8 +604,9 @@ public class ChatbotController {
                 && "NORMAL".equals(learningMode)
                 && turnsBeforeCurrent == 0
                 && !risk.shouldPivotQuestion()
+                && !QUICK_QUIZ_CUE_PATTERN.matcher(latestUserText).find()
                 && isConceptualFaqCandidate(latestUserText);
-        String faqHash = faqEligible ? digest("v10-socratic-core:" + normalizeFaqQuestion(latestUserText)) : null;
+        String faqHash = faqEligible ? digest("v11-highlight-miniquiz:" + normalizeFaqQuestion(latestUserText)) : null;
         String cachedFaqReply = null;
         if (faqEligible) {
             Optional<FaqCacheEntry> cachedFaq = faqCacheRepository
@@ -722,7 +726,7 @@ public class ChatbotController {
 
         String modeDirective = switch (learningMode) {
             case "STORY" -> "โหมดภารกิจเรื่องเล่า (STORY MISSION): ให้นำเสนอเนื้อหาและโจทย์ในรูปภารกิจจำลองสถานการณ์ที่สนุกและเข้ากับวิชา \""
-                    + subject + "\" (เช่น ภารกิจวิศวกรอวกาศ, ภารกิจไขรหัสห้องแล็บ, ภารกิจนักสืบ) โดยคงความถูกต้องของสูตร หลักสูตรแกนกลาง เอกสารเสริมของครู และการสอนทีละ 1 Step ครบถ้วน 100%";
+                    + subject + "\" (เช่น ภารกิจวิศวกรอวกาศ, ภารกิจไขรหัสห้องแล็บ, ภารกิจนักสืบ) โดยคงความถูกต้องของสูตร หลักสูตรแกนกลาง เอกสารเสริมของครู และการสอนชวนคิดทีละขั้นครบถ้วน 100%";
             case "BOSS" -> "โหมดท้าดวลบอสประจำบท (BOSS BATTLE — รอบที่ " + (bossRound > 0 ? bossRound : 1) + "/3): "
                     + "คิดสร้างโจทย์ท้าทายใหม่เอง 1 ข้อจากหลักการ/สูตรในเนื้อหาหรือขอบเขตบทเรียนนี้ (แม้ไฟล์ครูจะไม่มีโจทย์หรือใบงานก็ให้คิดโจทย์ใหม่เองได้เลย ห้ามซ้ำโจทย์เดิม) "
                     + "โดยไล่ระดับความยากตามรอบ (รอบ 1: พื้นฐาน, รอบ 2: ประยุกต์, รอบ 3: ท้าทายวิเคราะห์) "
@@ -731,6 +735,9 @@ public class ChatbotController {
                     + "หากตอบผิดห้ามเฉลยคำตอบ ให้ใบ้สั้น ๆ 1 ประโยคแล้วให้นักเรียนลองตีบอสข้อเดิมใหม่อีกครั้ง (ใส่ selfSolved=false)";
             default -> "";
         };
+
+        String quickQuizCadenceDirective = buildQuickQuizCadenceDirective(
+                priorTurns, latestUserText, learningMode, risk.shouldPivotQuestion());
 
         String learningObjectives = classroom == null || classroom.getLearningObjectives() == null
                 ? "" : classroom.getLearningObjectives().trim();
@@ -827,7 +834,7 @@ public class ChatbotController {
                   * **กดข้ามโดยยังไม่ตอบ:** ตอบรับพอดี ๆ ห้ามชมว่าตอบถูก และใส่ `masteryDelta: 0`
                 - **ความถูกต้องทางวิชาการและการจัดรูปแบบ:**
                   * ตรวจความถูกต้องของคำศัพท์ สูตร หน่วย ทิศทาง ตัวเลข และตัวสะกดภาษาไทย 100%% ทุกครั้งก่อนตอบ
-                  * แบ่งย่อหน้าสั้น ๆ อ่านสบายตา ใช้ข้อย่อย `- ` ได้ไม่เกิน 3–4 ข้อ ใช้ตัวหนา **...** เฉพาะหลักคิดสำคัญ ใช้ `> ` นำหน้าคำถามชวนคิดเด่น ๆ ได้ ใช้ตาราง Markdown (`| ... |`) เมื่อเปรียบเทียบ และ code block (``` ... ```) เมื่อสอนโค้ด
+                  * แบ่งย่อหน้าสั้น ๆ อ่านสบายตา ใช้ข้อย่อย `- ` ได้ไม่เกิน 3–4 ข้อ เน้นคำสำคัญ หลักการ หรือสูตรสั้น ๆ ด้วย `**...**` ประมาณ 2–4 จุดต่อย่อหน้า (เฉพาะคำหรือวลีสั้น ๆ ห้ามครอบทั้งประโยคยาว เพราะหน้าจอจะไฮไลต์คำใน `**...**` เป็นแถบสีปากกาเน้นข้อความให้จำง่าย) ใช้ `> ` นำหน้าคำถามชวนคิดเด่น ๆ ได้ ใช้ตาราง Markdown (`| ... |`) เมื่อเปรียบเทียบ และ code block (``` ... ```) เมื่อสอนโค้ด
                   * ใช้หัวข้อ `Step N: ชื่อขั้น` (หรือ `Step N (โจทย์ข้อ M): ชื่อขั้น`) **เฉพาะเมื่อ** กำลังพาทำโจทย์ทีละขั้นหรือเดินตามบทเรียนหลายขั้นต่อเนื่อง (แสดงเพียง 1 Step ต่อข้อความและนับเลขต่อเนื่อง ห้ามฝืนขึ้น `Step 1:` ในการทักทายหรือการถาม-ตอบเชิงแนวคิดสั้น ๆ)
                   * เขียนสูตรคณิตศาสตร์และฟิสิกส์ด้วยสัญลักษณ์ Unicode ปกติเท่านั้น เช่น ΣF = ma, fₛ = μₛ × N, m/s², 1/2, 30° ห้ามพิมพ์คำว่า Sigma แทน Σ และห้ามใช้เครื่องหมาย $ หรือคำสั่ง LaTeX เช่น $...$, \\times, \\mu, \\sum, \\frac, _{...}, ^{...} หรือ HTML เด็ดขาด
 
@@ -836,25 +843,24 @@ public class ChatbotController {
                 [[LEARNZY_META:{"topic":"ชื่อบทเรียนหลัก","masteryDelta":0,"hintLevel":0,"selfSolved":false,"aiRiskFlag":"NONE","aiRiskNote":"","quickQuiz":null,"suggestedActions":[],"suggestedQuestions":[]}]]
                 โดย:
                 %s
-                - suggestedActions (เลือกปุ่มแนะนำ 0 ถึง 3 ปุ่มที่เหมาะสมที่สุดจากชุด ["NEXT_STEP","EXPLAIN_SIMPLER","HINT","ANALOGY_EXAMPLE","PRACTICE_PROBLEM"] เท่านั้น):
+                - suggestedActions (เลือกปุ่มแนะนำ 0 ถึง 3 ปุ่มที่เหมาะสมที่สุดจากชุด ["NEXT_STEP","EXPLAIN_SIMPLER","HINT","ANALOGY_EXAMPLE","PRACTICE_PROBLEM","QUICK_CHECK"] เท่านั้น):
                   * ทักทายทั่วไป, สรุปรายชื่อหัวข้อ/สารบัญให้เด็กเลือก, หรือปฏิเสธคำถามนอกวิชา → ใส่ []
-                  * อธิบายแนวคิดหรือเนื้อหาสำคัญ → แนะนำ "PRACTICE_PROBLEM" เป็นหลัก เช่น ["PRACTICE_PROBLEM","EXPLAIN_SIMPLER"] หรือ ["PRACTICE_PROBLEM","NEXT_STEP"] เพื่อให้นักเรียนกดลองทำโจทย์ได้ทันที
-                  * กำลังตั้งโจทย์คำนวณ/คำถามรอนักเรียนตอบ หรือมี quickQuiz → เน้นตัวช่วยคิด เช่น ["HINT","ANALOGY_EXAMPLE"] หรือ ["HINT","EXPLAIN_SIMPLER"] (ห้ามใส่ "NEXT_STEP" เมื่อนักเรียนยังไม่ตอบ)
+                  * อธิบายแนวคิดหรือเนื้อหาสำคัญ (เมื่อรอบนี้ยังไม่ได้ส่ง quickQuiz) → แนะนำ "QUICK_CHECK" คู่กับ "PRACTICE_PROBLEM" หรือ "EXPLAIN_SIMPLER" เช่น ["QUICK_CHECK","PRACTICE_PROBLEM"] หรือ ["PRACTICE_PROBLEM","QUICK_CHECK"] เพื่อให้นักเรียนกดทวนความเข้าใจหรือลองทำโจทย์ได้ทันที
+                  * กำลังตั้งโจทย์คำนวณ/คำถามรอนักเรียนตอบ หรือรอบนี้ส่ง quickQuiz แล้ว → เน้นตัวช่วยคิด เช่น ["HINT","ANALOGY_EXAMPLE"] หรือ ["HINT","EXPLAIN_SIMPLER"] (ห้ามใส่ "NEXT_STEP" เมื่อนักเรียนยังไม่ตอบ และห้ามใส่ "QUICK_CHECK" เมื่อรอบนี้ส่ง quickQuiz ไปแล้ว)
                   * นักเรียนตอบผิด หรือกำลังให้คำใบ้/อธิบายซ้ำ → เลือก ["HINT","ANALOGY_EXAMPLE"] หรือ ["EXPLAIN_SIMPLER","HINT"] (ห้ามใส่ "NEXT_STEP")
-                  * นักเรียนตอบถูกหรือทำโจทย์ข้อนั้นเสร็จแล้ว → เลือก ["PRACTICE_PROBLEM","NEXT_STEP"] หรือ ["PRACTICE_PROBLEM"]
+                  * นักเรียนตอบถูกหรือทำโจทย์ข้อนั้นเสร็จแล้ว → เลือก ["PRACTICE_PROBLEM","QUICK_CHECK"] หรือ ["PRACTICE_PROBLEM","NEXT_STEP"] (ห้ามใส่ "QUICK_CHECK" หากส่ง quickQuiz ในรอบนี้แล้ว)
                 - suggestedQuestions (ปุ่มคำถามชวนถามต่อ 2 ถึง 3 ข้อสั้น ๆ ไม่เกิน 55 ตัวอักษร/ข้อ เขียนในมุมมองผู้เรียนเพื่อให้เด็กกดถามได้ทันที):
                   * รอบอธิบายแนวคิดหรือจบโจทย์ → ตั้ง 2–3 คำถามชวนสงสัยที่ต่อยอดจากเรื่องที่เพิ่งคุย (เช่น "ทำไม...ถึงเป็นแบบนั้น?", "ถ้าเปลี่ยนเงื่อนไขเป็น...จะเกิดอะไรขึ้น?", "ขอตัวอย่างในชีวิตจริงเพิ่มหน่อย")
                   * รอบสรุปภาพรวมสารบัญ → ใส่ 2–3 ปุ่มหัวข้อที่นักเรียนกดเริ่มเรียนได้ทันที (เช่น "เริ่มอธิบายเรื่อง...ก่อนเลยครับ")
                   * รอบกำลังตั้งโจทย์รอนักเรียนตอบ หรือรอบตรวจพบพฤติกรรมเสี่ยง → ใส่เฉพาะ 1–2 คำถามขอความเข้าใจเพิ่มที่ไม่เฉลยคำตอบ (เช่น "ยังไม่แน่ใจว่าเริ่มจากสูตรไหน", "ขอดูตัวอย่างคล้าย ๆ กันก่อน") ห้ามมีคำว่า "เฉลย" หรือคำตอบอยู่ในคำถามเด็ดขาด
                   * รอบปฏิเสธเรื่องนอกวิชา → ใส่ []
-                - quickQuiz (การ์ดควิซกดตอบในแชต — ใช้เท่าที่จำเป็นจริง ๆ เท่านั้น):
-                  * **ค่าเริ่มต้นให้ใส่ `quickQuiz: null` เสมอ!** ให้เน้นคำถามปลายเปิดที่นักเรียนต้องพิมพ์คิดและอธิบายเหตุผลเองเป็นหลัก
-                  * **ห้ามตอบเพียงคำรับคำสั้น ๆ เช่น 'ยินดีครับ' หรือ 'ได้เลยครับ' โดยไม่มีคำถามหรือเนื้อหาหลักต่อท้ายเด็ดขาด และหากนักเรียนขอให้ตั้งคำถามทดสอบความเข้าใจ ให้เขียนคำถามปลายเปิดลงในข้อความหลักโดยตรง (quickQuiz: null) เป็นหลัก**
-                  * อนุญาตให้ส่ง `quickQuiz` เฉพาะนาน ๆ ครั้งจริง ๆ เท่านั้น (ไม่เกิน 1 ครั้งต่อ 4-5 รอบสนทนา หรือตอนเริ่มบทใหม่เพื่อเช็กพื้นฐานสั้น ๆ) และ **ห้ามส่ง quickQuiz ติดต่อกัน 2 รอบเด็ดขาด**
-                  * หากส่ง quickQuiz ใช้รูปแบบ JSON object: {"question":"คำถามสั้น ๆ","options":["ก. ตัวเลือกที่ 1","ข. ตัวเลือกที่ 2","ค. ตัวเลือกที่ 3"],"correctIndex":0} (correctIndex เป็นเลข 0-based ที่ถูกต้อง 100%%)
-                  * **คุณภาพตัวเลือก:** ห้ามสร้างตัวเลือกหลอกแบบผิดชัดหรือไร้สาระ ทุกตัวเลือกหลอกต้องเป็นแนวคิดที่นักเรียนอาจสับสนได้จริง
-                  * **รูปแบบข้อความเมื่อส่ง quickQuiz:** ห้ามพิมพ์คำถามหรือตัวเลือก ก. ข. ค. ซ้ำลงในเนื้อความหลัก และห้ามจบข้อความหลักด้วยเครื่องหมาย ":" เปล่า ๆ ให้จบด้วยประโยคชวนเลือกตอบสั้น ๆ เช่น "ลองเลือกคำตอบจากการ์ดด้านล่างดูนะครับ"
-                  * ในรอบปกติที่ต้องการฝึกคิดวิเคราะห์ อธิบายเหตุผล คำนวณ หรือยกตัวอย่าง ให้ใส่ `quickQuiz: null` และเขียนคำถามปลายเปิดไว้ในเนื้อความหลักตามปกติ
+                - quickQuiz (การ์ดควิซทวนความเข้าใจระหว่างเรียน — Mini Comprehension Check):
+                  * ใช้เป็นจุดเช็กความเข้าใจสั้น ๆ ที่สนุกและไม่กดดัน โดยแทรกอย่างเป็นธรรมชาติทุก ๆ 2–3 รอบการสอนหลังอธิบายแนวคิดสำคัญเสร็จ (ตามจังหวะที่ระบุใน `<student_context>`) และ **ต้องส่ง `quickQuiz` ทันที** เมื่อนักเรียนกดปุ่มหรือขอ *"ทวนความเข้าใจ / เช็กความเข้าใจ / ควิซสั้น / ทดสอบความเข้าใจ"* (ตราบใดที่อยู่ในขอบเขตวิชาและไม่ใช่โหมดดวลบอส)
+                  * **ห้ามส่ง `quickQuiz` ติดต่อกัน 2 รอบเด็ดขาด** และในรอบที่กำลังพาคำนวณค้างกลางโจทย์ของนักเรียน ตรวจคำตอบผิดต้องใบ้เพิ่ม ทักทาย หรือโหมดดวลบอส ให้ใส่ `quickQuiz: null` แล้วใช้คำถามปลายเปิดในข้อความหลักแทน
+                  * **ห้ามตอบเพียงคำรับคำสั้น ๆ เช่น 'ยินดีครับ' หรือ 'ได้เลยครับ' โดยไม่มีเนื้อหาหรือการ์ด `quickQuiz` ต่อท้ายเด็ดขาด** และห้ามเฉลยคำตอบของควิซไว้ในเนื้อความหลัก
+                  * รูปแบบ JSON object: {"question":"คำถามเช็กความเข้าใจสั้น ๆ 1 ข้อ","options":["ก. ตัวเลือกที่ 1","ข. ตัวเลือกที่ 2","ค. ตัวเลือกที่ 3"],"correctIndex":0} (มี 3–4 ตัวเลือก และตรวจ `correctIndex` แบบ 0-based ให้ถูกต้อง 100%%)
+                  * **คุณภาพตัวเลือก:** ห้ามสร้างตัวเลือกหลอกแบบผิดชัดหรือไร้สาระ ทุกตัวเลือกหลอกต้องมาจากจุดที่นักเรียนมักเข้าใจคลาดเคลื่อนจริง (misconception-based distractors)
+                  * **รูปแบบข้อความเมื่อส่ง quickQuiz:** ห้ามพิมพ์คำถามหรือตัวเลือก ก. ข. ค. ซ้ำลงในเนื้อความหลัก และห้ามจบข้อความหลักด้วยเครื่องหมาย ":" เปล่า ๆ ให้จบอย่างอบอุ่นชวนนักเรียนกดเลือกคำตอบจากการ์ดด้านล่าง เช่น "ลองเช็กความเข้าใจกันสั้น ๆ จากการ์ดด้านล่างดูนะครับ" (และห้ามใส่ `"QUICK_CHECK"` ใน `suggestedActions` ในรอบที่มี `quickQuiz` แล้ว)
                 - masteryDelta:
                   * ใส่ 0 เสมอหากนักเรียนแค่ถามให้อธิบาย ขอสรุป ขอตัวอย่าง หรือขอคำใบ้โดยยังไม่ได้ตอบ/อธิบายด้วยตนเอง (ห้ามเพิ่มคะแนนให้การถามเฉย ๆ)
                   * ใส่ 10 ถึง 18 เฉพาะเมื่อนักเรียนลองอธิบายหลักการ แสดงวิธีคิด หรือตอบคำถามได้ถูกต้องตามความสามารถจริง (ตอบถูกบางส่วนใส่ 10, อธิบายเหตุผลครบถ้วนหรือแก้โจทย์ถูกเองใส่ 15-18)
@@ -880,6 +886,7 @@ public class ChatbotController {
                 %s
                 %s
                 %s
+                %s
                 </student_context>
                 """.formatted(
                 subject, teacherDisplay, teacherDisplay, teacherStyle, customRules,
@@ -894,7 +901,7 @@ public class ChatbotController {
                 studentPseudoId, studentGrade, effectiveProgress,
                 interestDirective,
                 buildLearningSnapshotDirective(studentActivityOpt.orElse(null), classroom),
-                scaffoldingRule, antiCheatDirective, imageDirective, modeDirective);
+                scaffoldingRule, antiCheatDirective, imageDirective, modeDirective, quickQuizCadenceDirective);
 
         boolean quickQuizAnswer = Boolean.TRUE.equals(request.quickQuizAnswer())
                 || latestUserText.startsWith("ตอบ:");
@@ -1129,7 +1136,8 @@ public class ChatbotController {
         result.put("serverProgressByTopic", serverProgress);
         if (parsed.quickQuiz() != null) result.put("quickQuiz", parsed.quickQuiz());
         List<String> sanitizedActions = sanitizeSuggestedActions(
-                parsed.suggestedActions(), finalRisk.shouldPivotQuestion(), effectiveDelta, effectiveSelfSolved);
+                parsed.suggestedActions(), finalRisk.shouldPivotQuestion(), effectiveDelta, effectiveSelfSolved,
+                parsed.quickQuiz() != null);
         if (sanitizedActions != null) result.put("suggestedActions", sanitizedActions);
         List<String> sanitizedQuestions = sanitizeSuggestedQuestions(
                 parsed.suggestedQuestions(), finalRisk.shouldPivotQuestion());
@@ -1200,8 +1208,44 @@ public class ChatbotController {
     }
 
     private static final Set<String> VALID_SUGGESTED_ACTIONS = Set.of(
-            "NEXT_STEP", "EXPLAIN_SIMPLER", "HINT", "ANALOGY_EXAMPLE", "PRACTICE_PROBLEM"
+            "NEXT_STEP", "EXPLAIN_SIMPLER", "HINT", "ANALOGY_EXAMPLE", "PRACTICE_PROBLEM", "QUICK_CHECK"
     );
+
+    static String buildQuickQuizCadenceDirective(
+            List<ChatTurn> priorTurns, String latestUserText, String learningMode, boolean shouldPivot) {
+        if ("BOSS".equals(learningMode) || shouldPivot) {
+            return "จังหวะควิซทวนความเข้าใจรอบนี้: ใส่ quickQuiz: null (เน้นให้นักเรียนพิมพ์คิดวิเคราะห์ด้วยตนเอง)";
+        }
+        String text = latestUserText == null ? "" : latestUserText.trim();
+        int turnsSinceLastQuiz = 0;
+        boolean lastAssistantHadQuiz = false;
+        boolean seenAssistant = false;
+        if (priorTurns != null) {
+            for (int i = priorTurns.size() - 1; i >= 0; i--) {
+                ChatTurn turn = priorTurns.get(i);
+                if (turn == null || !"assistant".equals(turn.role())) continue;
+                String content = turn.content() == null ? "" : turn.content();
+                boolean hadQuiz = content.contains(QUIZ_SUMMARY_MARKER);
+                if (!seenAssistant) {
+                    seenAssistant = true;
+                    lastAssistantHadQuiz = hadQuiz;
+                }
+                if (hadQuiz) break;
+                turnsSinceLastQuiz++;
+            }
+        }
+        if (!text.isEmpty() && !text.startsWith("ตอบ:") && QUICK_QUIZ_CUE_PATTERN.matcher(text).find()) {
+            return "จังหวะควิซทวนความเข้าใจรอบนี้ (คำขอตรงจากนักเรียน): หากอยู่ในขอบเขตวิชา ต้องส่งการ์ด quickQuiz เชิงความเข้าใจ 1 ข้อในรอบนี้ทันที (3–4 ตัวเลือกที่ชวนคิดจริง, ตรวจ correctIndex ให้ถูก 100%, ห้ามพิมพ์ตัวเลือก ก. ข. ค. ซ้ำในข้อความหลัก และห้ามใส่ QUICK_CHECK ใน suggestedActions)";
+        }
+        if (lastAssistantHadQuiz) {
+            return "จังหวะควิซทวนความเข้าใจรอบนี้: รอบก่อนหน้าเพิ่งส่งการ์ด quickQuiz ไปแล้ว รอบนี้ต้องใส่ quickQuiz: null เสมอ (ห้ามส่ง quickQuiz ติดต่อกัน 2 รอบ)";
+        }
+        if (turnsSinceLastQuiz >= 2 && !text.isEmpty() && !SIMPLE_GREETING_ACK_PATTERN.matcher(text).matches()) {
+            return "จังหวะควิซทวนความเข้าใจรอบนี้: ผ่านมาแล้ว " + turnsSinceLastQuiz
+                    + " รอบการสอนโดยยังไม่มีควิซสั้น — หากจบรอบอธิบายแนวคิดแล้ว นี่คือจังหวะเหมาะที่จะแทรก quickQuiz เช็กความเข้าใจสั้น ๆ 1 ข้ออย่างเป็นธรรมชาติ (แต่หากกำลังพาคำนวณค้างกลางโจทย์ของนักเรียนหรือตรวจคำตอบผิด สามารถใส่ quickQuiz: null ไปก่อนได้)";
+        }
+        return "";
+    }
 
     static String appendQuizSummary(String cleanReply, QuickQuizData quiz) {
         String base = cleanReply == null ? "" : cleanReply.trim();
@@ -1209,7 +1253,7 @@ public class ChatbotController {
         if (base.contains(quiz.question())) return base;
         StringBuilder sb = new StringBuilder(base);
         if (!base.isEmpty()) sb.append("\n\n");
-        sb.append("**คำถามเช็กความเข้าใจ:** ").append(quiz.question());
+        sb.append(QUIZ_SUMMARY_MARKER).append(" ").append(quiz.question());
         if (quiz.options() != null) {
             for (String option : quiz.options()) {
                 sb.append("\n- ").append(option);
@@ -1356,14 +1400,17 @@ public class ChatbotController {
 
     static List<String> sanitizeSuggestedActions(
             List<String> actions, boolean shouldPivot, int masteryDelta, boolean selfSolved) {
+        return sanitizeSuggestedActions(actions, shouldPivot, masteryDelta, selfSolved, false);
+    }
+
+    static List<String> sanitizeSuggestedActions(
+            List<String> actions, boolean shouldPivot, int masteryDelta, boolean selfSolved, boolean hasQuickQuiz) {
         if (actions == null) return null;
-        if (shouldPivot || masteryDelta < 0) {
-            return actions.stream()
-                    .filter(Objects::nonNull)
-                    .filter(action -> !"NEXT_STEP".equals(action))
-                    .toList();
-        }
-        return actions.stream().filter(Objects::nonNull).toList();
+        return actions.stream()
+                .filter(Objects::nonNull)
+                .filter(action -> !((shouldPivot || masteryDelta < 0) && "NEXT_STEP".equals(action)))
+                .filter(action -> !(hasQuickQuiz && "QUICK_CHECK".equals(action)))
+                .toList();
     }
 
     static List<String> sanitizeSuggestedQuestions(List<String> questions, boolean shouldPivot) {
@@ -1906,10 +1953,12 @@ public class ChatbotController {
                 || clean.contains("แสดงว่า")
                 || hasDigitAttempt;
         if (hasStudentAttempt) return false;
-        // คำขอโจทย์ฝึกหัด คำถามทดสอบ หรือกดปุ่มข้ามไป Step ถัดไป ยังไม่ใช่การตอบคำถามของนักเรียน
+        // คำขอโจทย์ฝึกหัด คำถามทดสอบ/ควิซทวนความเข้าใจ หรือกดปุ่มข้ามไป Step ถัดไป ยังไม่ใช่การตอบคำถามของนักเรียน
         if (clean.contains("ขอโจทย์") || clean.contains("ขอแบบฝึกหัด")
                 || clean.contains("ลองทำโจทย์") || clean.contains("ทำโจทย์")
                 || clean.contains("ตั้งคำถามทดสอบ") || clean.contains("ทดสอบความเข้าใจ")
+                || clean.contains("ทวนความเข้าใจ") || clean.contains("เช็กความเข้าใจ")
+                || clean.contains("เช็คความเข้าใจ") || clean.contains("ควิซ")
                 || clean.contains("ไป step ถัดไป")) {
             return true;
         }
@@ -2360,8 +2409,8 @@ public class ChatbotController {
     private String buildReferenceContext(List<CourseMaterial> materials, List<CourseMaterial> allMaterials) {
         if (allMaterials == null || allMaterials.isEmpty()) {
             return "ขณะนี้ครูยังไม่ได้อัปโหลดไฟล์สไลด์หรือเอกสาร PDF เพิ่มเติมในห้องเรียนนี้ — ห้ามปฏิเสธการสอนหรือหยุดตอบเพียงเพราะยังไม่มีไฟล์! "
-                    + "หากนักเรียนกดขอสรุปสไลด์/เอกสาร ขอโจทย์ฝึกหัด หรือขอติว ให้แจ้งสั้น ๆ อย่างเป็นกันเองเพียง 1 ประโยคว่าตอนนี้ยังไม่มีไฟล์สไลด์แนบในห้อง แต่พี่ LZ ช่วยปูพื้นฐานจากเนื้อหาวิชานี้ให้ได้เลย "
-                    + "แล้วเริ่มสอน Step 1 ตามชื่อรายวิชา ระดับชั้น ขอบเขตบทเรียน และหลักสูตรแกนกลางทันที";
+                    + "หากนักเรียนถามถึงสไลด์/เอกสารโดยตรง ให้แจ้งสั้น ๆ อย่างเป็นกันเองเพียง 1 ประโยคว่าตอนนี้ยังไม่มีไฟล์สไลด์แนบในห้อง แต่พี่ LZ ช่วยอธิบายและฝึกคิดจากเนื้อหาวิชานี้ให้ได้เลย (ถ้าไม่ได้ถามถึงไฟล์ ไม่ต้องพูดถึงการไม่มีไฟล์) "
+                    + "แล้วเริ่มสอนอย่างอบอุ่นตามชื่อรายวิชา ระดับชั้น ขอบเขตบทเรียน และหลักสูตรแกนกลางทันที";
         }
         List<String> fileNames = allMaterials.stream()
                 .map(CourseMaterial::getFileName)

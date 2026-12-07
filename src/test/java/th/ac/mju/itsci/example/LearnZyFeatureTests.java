@@ -1576,9 +1576,45 @@ class LearnZyFeatureTests {
                                 ChatbotController.class, "sanitizeSuggestedActions", actions, false, -3, false));
                 assertEquals(List.of("HINT", "NEXT_STEP", "EXPLAIN_SIMPLER"), ReflectionTestUtils.invokeMethod(
                                 ChatbotController.class, "sanitizeSuggestedActions", actions, false, 5, true));
+                assertEquals(List.of("QUICK_CHECK", "PRACTICE_PROBLEM"), ReflectionTestUtils.invokeMethod(
+                                ChatbotController.class, "sanitizeSuggestedActions",
+                                List.of("QUICK_CHECK", "PRACTICE_PROBLEM"), false, 0, false));
+                assertEquals(List.of("HINT"), ReflectionTestUtils.invokeMethod(
+                                ChatbotController.class, "sanitizeSuggestedActions",
+                                List.of("QUICK_CHECK", "HINT"), false, 0, false, true));
                 assertEquals(List.of("ขอดูตัวอย่างคล้าย ๆ กันก่อน"), ReflectionTestUtils.invokeMethod(
                                 ChatbotController.class, "sanitizeSuggestedQuestions",
                                 List.of("ขอเฉลยเลยครับ", "ข้ามไป Step ถัดไปเลย", "ขอดูตัวอย่างคล้าย ๆ กันก่อน"), true));
+
+                // 4b. Mini-quiz cadence directive & pure request guard
+                assertTrue(chatbotController.isPureExplanationOrHintRequest(
+                                "ขอควิซเล็ก ๆ ทวนความเข้าใจเรื่องที่กำลังเรียน 1 ข้อหน่อยครับ"));
+                String requestedQuizDirective = ReflectionTestUtils.invokeMethod(
+                                ChatbotController.class, "buildQuickQuizCadenceDirective",
+                                List.of(new ChatbotController.ChatTurn("assistant", "อธิบายเรื่องแรงเสียดทานเสร็จแล้วครับ")),
+                                "ขอควิซเล็ก ๆ ทวนความเข้าใจเรื่องที่กำลังเรียน 1 ข้อหน่อยครับ", "NORMAL", false);
+                assertNotNull(requestedQuizDirective);
+                assertTrue(requestedQuizDirective.contains("ต้องส่งการ์ด quickQuiz"));
+                String backToBackDirective = ReflectionTestUtils.invokeMethod(
+                                ChatbotController.class, "buildQuickQuizCadenceDirective",
+                                List.of(new ChatbotController.ChatTurn("assistant", "ลองเลือกนะครับ\n\n**คำถามเช็กความเข้าใจ:** ข้อใดถูก")),
+                                "อธิบายเพิ่มอีกนิดครับ", "NORMAL", false);
+                assertNotNull(backToBackDirective);
+                assertTrue(backToBackDirective.contains("quickQuiz: null"));
+                String gentleNudgeDirective = ReflectionTestUtils.invokeMethod(
+                                ChatbotController.class, "buildQuickQuizCadenceDirective",
+                                List.of(
+                                                new ChatbotController.ChatTurn("assistant", "รอบที่ 1 อธิบายนิยาม"),
+                                                new ChatbotController.ChatTurn("user", "แล้วตัวอย่างล่ะครับ"),
+                                                new ChatbotController.ChatTurn("assistant", "รอบที่ 2 ยกตัวอย่าง")),
+                                "แล้วต่างจากแรงจลน์ยังไงครับ", "NORMAL", false);
+                assertNotNull(gentleNudgeDirective);
+                assertTrue(gentleNudgeDirective.contains("จังหวะเหมาะ"));
+                String bossModeDirective = ReflectionTestUtils.invokeMethod(
+                                ChatbotController.class, "buildQuickQuizCadenceDirective",
+                                List.of(), "ขอควิซทวนความเข้าใจหน่อย", "BOSS", false);
+                assertNotNull(bossModeDirective);
+                assertTrue(bossModeDirective.contains("quickQuiz: null"));
 
                 // 5. filterReferencedSources: hide when uncited on general query; narrow to cited pages & cap <= 2 files, <= 3 pages
                 List<Map<String, Object>> sampleSources = List.of(
