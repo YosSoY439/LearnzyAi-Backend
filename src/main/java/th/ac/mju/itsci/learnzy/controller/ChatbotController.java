@@ -796,6 +796,7 @@ public class ChatbotController {
                   * นักเรียนตอบถูกหรือทำโจทย์ข้อนั้นเสร็จแล้ว → เลือก ["PRACTICE_PROBLEM"] หรือ ["NEXT_STEP","PRACTICE_PROBLEM"]
                 - quickQuiz (การ์ดควิซกดตอบในแชต — ใช้เท่าที่จำเป็นจริง ๆ เท่านั้น):
                   * **ค่าเริ่มต้นให้ใส่ `quickQuiz: null` เสมอ!** ให้เน้นคำถามปลายเปิดที่นักเรียนต้องพิมพ์คิดและอธิบายเหตุผลเองเป็นหลัก
+                  * **ห้ามตอบเพียงคำรับคำสั้น ๆ เช่น 'ยินดีครับ' หรือ 'ได้เลยครับ' โดยไม่มีคำถามหรือเนื้อหาหลักต่อท้ายเด็ดขาด และหากนักเรียนขอให้ตั้งคำถามทดสอบความเข้าใจ ให้เขียนคำถามปลายเปิดลงในข้อความหลักโดยตรง (quickQuiz: null) เป็นหลัก**
                   * อนุญาตให้ส่ง `quickQuiz` เฉพาะนาน ๆ ครั้งจริง ๆ เท่านั้น (ไม่เกิน 1 ครั้งต่อ 4-5 รอบสนทนา หรือตอนเริ่มบทใหม่เพื่อเช็กพื้นฐานสั้น ๆ) และ **ห้ามส่ง quickQuiz ติดต่อกัน 2 รอบเด็ดขาด**
                   * หากส่ง quickQuiz ใช้รูปแบบ JSON object: {"question":"คำถามสั้น ๆ","options":["ก. ตัวเลือกที่ 1","ข. ตัวเลือกที่ 2","ค. ตัวเลือกที่ 3"],"correctIndex":0} (correctIndex เป็นเลข 0-based ที่ถูกต้อง 100%%)
                   * **คุณภาพตัวเลือก:** ห้ามสร้างตัวเลือกหลอกแบบผิดชัดหรือไร้สาระ ทุกตัวเลือกหลอกต้องเป็นแนวคิดที่นักเรียนอาจสับสนได้จริง
@@ -1238,6 +1239,25 @@ public class ChatbotController {
         return -1;
     }
 
+    private static int advancePastMetaSuffix(String text, int jsonEnd) {
+        int afterJson = jsonEnd;
+        while (afterJson < text.length() && Character.isWhitespace(text.charAt(afterJson))) {
+            afterJson++;
+        }
+        if (text.startsWith("```", afterJson)) {
+            afterJson += 3;
+            while (afterJson < text.length() && Character.isWhitespace(text.charAt(afterJson))) {
+                afterJson++;
+            }
+        }
+        int closingBrackets = 0;
+        while (closingBrackets < 2 && afterJson < text.length() && text.charAt(afterJson) == ']') {
+            afterJson++;
+            closingBrackets++;
+        }
+        return afterJson;
+    }
+
     ParsedMeta extractAndStripMeta(String rawReply) {
         if (rawReply == null) return new ParsedMeta("", "", 0, 0, false, "NONE", "", null, null);
         String topic = "";
@@ -1261,24 +1281,8 @@ public class ChatbotController {
             if (jsonEnd > jsonStart) {
                 int openBrace = normalized.indexOf('{', jsonStart);
                 String jsonStr = normalized.substring(openBrace, jsonEnd);
-                int afterJson = jsonEnd;
-                while (afterJson < normalized.length() && Character.isWhitespace(normalized.charAt(afterJson))) {
-                    afterJson++;
-                }
-                if (normalized.startsWith("```", afterJson)) {
-                    afterJson += 3;
-                    while (afterJson < normalized.length() && Character.isWhitespace(normalized.charAt(afterJson))) {
-                        afterJson++;
-                    }
-                }
-                int closingBrackets = 0;
-                while (closingBrackets < 2 && afterJson < normalized.length() && normalized.charAt(afterJson) == ']') {
-                    afterJson++;
-                    closingBrackets++;
-                }
-                stripped = (closingBrackets == 0
-                        ? normalized.substring(0, tagStart)
-                        : normalized.substring(0, tagStart) + normalized.substring(afterJson)).trim();
+                int afterJson = advancePastMetaSuffix(normalized, jsonEnd);
+                stripped = (normalized.substring(0, tagStart) + normalized.substring(afterJson)).trim();
                 try {
                     JsonNode node = objectMapper.readTree(jsonStr);
                     topic = node.path("topic").asText("").trim();
@@ -1299,7 +1303,9 @@ public class ChatbotController {
                                 if (!cleanOpt.isBlank() && opts.size() < 4) opts.add(cleanOpt);
                             }
                         }
-                        int correctIdx = quizNode.path("correctIndex").asInt(-1);
+                        int correctIdx = quizNode.has("correctIndex")
+                                ? quizNode.path("correctIndex").asInt(-1)
+                                : quizNode.path("correct_index").asInt(-1);
                         if (!qText.isBlank() && opts.size() >= 2 && correctIdx >= 0 && correctIdx < opts.size()) {
                             quickQuiz = new QuickQuizData(qText, opts, correctIdx);
                         }
@@ -1315,13 +1321,32 @@ public class ChatbotController {
                         }
                         suggestedActions = parsedActions;
                     }
-                } catch (Exception ignored) { }
+                } catch (Exception parseEx) {
+                    System.err.println("Failed to parse LEARNZY_META JSON: " + parseEx.getMessage());
+                }
             } else {
                 // Always strip truncated/malformed [[LEARNZY_META: or [LEARNZY_META: tail so raw JSON never leaks.
                 int doubleClose = normalized.indexOf("]]", jsonStart);
                 stripped = (doubleClose >= 0
                         ? normalized.substring(0, tagStart) + normalized.substring(doubleClose + 2)
                         : normalized.substring(0, tagStart)).trim();
+            }
+            while (true) {
+                int extraTag = findLastMetaTagStart(stripped);
+                if (extraTag < 0) break;
+                int extraPrefixLen = stripped.startsWith("[[", extraTag)
+                        ? "[[LEARNZY_META:".length() : "[LEARNZY_META:".length();
+                int extraJsonStart = extraTag + extraPrefixLen;
+                int extraJsonEnd = findJsonObjectEnd(stripped, extraJsonStart);
+                if (extraJsonEnd > extraJsonStart) {
+                    int afterExtra = advancePastMetaSuffix(stripped, extraJsonEnd);
+                    stripped = (stripped.substring(0, extraTag) + stripped.substring(afterExtra)).trim();
+                } else {
+                    int doubleClose = stripped.indexOf("]]", extraJsonStart);
+                    stripped = (doubleClose >= 0
+                            ? stripped.substring(0, extraTag) + stripped.substring(doubleClose + 2)
+                            : stripped.substring(0, extraTag)).trim();
+                }
             }
         } else {
             int partialTail = findTrailingPartialMetaStart(normalized);

@@ -303,9 +303,9 @@ public class GeminiService {
         String cachedContentName = preferFallbackFirst ? null : tryResolveContextCache(preferredUrl, systemPrompt);
         boolean usedContextCache = cachedContentName != null;
 
-        Map<String, Object> inlineRequestBody = buildChatRequestBody(systemPrompt, contents, null, 4_096, 0.25);
+        Map<String, Object> inlineRequestBody = buildChatRequestBody(systemPrompt, contents, null, 8_192, 0.25);
         Map<String, Object> primaryRequestBody = usedContextCache
-                ? buildChatRequestBody(systemPrompt, contents, cachedContentName, 4_096, 0.25)
+                ? buildChatRequestBody(systemPrompt, contents, cachedContentName, 8_192, 0.25)
                 : inlineRequestBody;
 
         try {
@@ -326,7 +326,7 @@ public class GeminiService {
                             + "); retrying with extracted text context only");
                     List<Object> textOnlyContents = stripFileDataParts(contents);
                     Map<String, Object> textOnlyBody = buildChatRequestBody(
-                            systemPrompt, textOnlyContents, null, 4_096, 0.25);
+                            systemPrompt, textOnlyContents, null, 8_192, 0.25);
                     usedContextCache = false;
                     rawResponse = generateContentWithRetry(
                             textOnlyBody, textOnlyBody, tier, preferFallbackFirst);
@@ -339,7 +339,7 @@ public class GeminiService {
             recordUsage(root);
             String finishReason = root.path("candidates").path(0).path("finishReason").asText("");
             StringBuilder reply = new StringBuilder(extractChatText(root));
-            if (reply.isEmpty()) {
+            if (reply.toString().isBlank()) {
                 throw new RuntimeException("Gemini ไม่ได้ส่งข้อความกลับมา");
             }
 
@@ -350,7 +350,7 @@ public class GeminiService {
                 continuedContents.add(Map.of("role", "user", "parts", List.of(Map.of(
                         "text", CHAT_CONTINUATION_PROMPT))));
                 Map<String, Object> continuationRequest = buildChatRequestBody(systemPrompt, continuedContents, null,
-                        1_000, 0.3);
+                        4_096, 0.3);
 
                 JsonNode continuationRoot = objectMapper.readTree(generateContentWithRetry(
                         continuationRequest, continuationRequest, tier, preferFallbackFirst));
@@ -365,6 +365,8 @@ public class GeminiService {
                 throw new ResponseStatusException(HttpStatus.BAD_GATEWAY,
                         "AI ส่งคำตอบไม่จบ กรุณาลองส่งคำถามอีกครั้ง");
             }
+            recoverIncompleteReplyIfNeeded(systemPrompt, contents, reply, finishReason,
+                    latestUserText, tier, preferFallbackFirst, root, null);
             return new ChatGenerationResult(reply.toString(), tier.name(), usedContextCache);
         } catch (ResponseStatusException e) {
             throw e;
@@ -465,7 +467,7 @@ public class GeminiService {
 
         String cachedContentName = tryResolveContextCache(targetUrl, systemPrompt);
         boolean usedContextCache = cachedContentName != null;
-        Map<String, Object> requestBody = buildChatRequestBody(systemPrompt, contents, cachedContentName, 4_096, 0.25);
+        Map<String, Object> requestBody = buildChatRequestBody(systemPrompt, contents, cachedContentName, 8_192, 0.25);
 
         boolean emittedAnyChunk = false;
         try {
@@ -532,7 +534,7 @@ public class GeminiService {
             }
             if (lastUsageRoot != null)
                 recordUsage(lastUsageRoot);
-            if (fullReply.isEmpty()) {
+            if (fullReply.toString().isBlank()) {
                 System.err.println("Gemini stream returned empty body; switching directly to fallback model");
                 ChatGenerationResult fallback = askChatbotRoutedInternal(
                         systemPrompt, contents, latestUserText, tier, true);
@@ -548,10 +550,24 @@ public class GeminiService {
                     continuedContents.add(Map.of("role", "user", "parts", List.of(Map.of(
                             "text", CHAT_CONTINUATION_PROMPT))));
                     Map<String, Object> continuationRequest = buildChatRequestBody(systemPrompt, continuedContents, null,
-                            1_500, 0.3);
-                    JsonNode continuationRoot = objectMapper.readTree(generateContentWithRetry(
-                            continuationRequest, continuationRequest, tier, false));
+                            4_096, 0.3);
+                    String rawContJson;
+                    try {
+                        rawContJson = generateContentWithRetry(continuationRequest, continuationRequest, tier, false);
+                    } catch (RestClientResponseException rejected) {
+                        int status = rejected.getStatusCode().value();
+                        if (hasFileDataParts(continuedContents) && (status == 400 || status == 403 || status == 404)) {
+                            List<Object> strippedContents = stripFileDataParts(continuedContents);
+                            Map<String, Object> strippedRequest = buildChatRequestBody(
+                                    systemPrompt, strippedContents, null, 4_096, 0.3);
+                            rawContJson = generateContentWithRetry(strippedRequest, strippedRequest, tier, false);
+                        } else {
+                            throw rejected;
+                        }
+                    }
+                    JsonNode continuationRoot = objectMapper.readTree(rawContJson);
                     recordUsage(continuationRoot);
+                    lastUsageRoot = continuationRoot;
                     String continuationText = extractChatText(continuationRoot);
                     if (continuationText.isBlank())
                         break;
@@ -566,6 +582,8 @@ public class GeminiService {
                     break;
                 }
             }
+            recoverIncompleteReplyIfNeeded(systemPrompt, contents, fullReply, lastFinishReason,
+                    latestUserText, tier, false, lastUsageRoot, onChunk);
             return new ChatGenerationResult(fullReply.toString(), tier.name(), usedContextCache);
         } catch (Exception streamError) {
             // Never append a second full reply onto an already-streamed partial response.
@@ -774,14 +792,17 @@ public class GeminiService {
         return matcher.find() ? matcher.group(1) : null;
     }
 
-    private String extractChatText(JsonNode root) {
+    String extractChatText(JsonNode root) {
         JsonNode parts = root.path("candidates").path(0).path("content").path("parts");
         StringBuilder text = new StringBuilder();
         if (parts.isArray()) {
             for (JsonNode part : parts) {
+                if (part.path("thought").asBoolean(false)) {
+                    continue;
+                }
                 String value = part.path("text").asText("");
-                if (!value.isBlank()) {
-                    if (!text.isEmpty())
+                if (!value.isEmpty()) {
+                    if (!text.isEmpty() && text.charAt(text.length() - 1) != '\n' && value.charAt(0) != '\n')
                         text.append("\n");
                     text.append(value);
                 }
@@ -795,8 +816,211 @@ public class GeminiService {
                     + "ทำประโยคและขั้นตอนที่ค้างอยู่ให้สมบูรณ์ ปิด Markdown ตัวหนาที่ยังเปิดอยู่ "
                     + "และปิดท้ายด้วยแท็กบรรทัดเดียว [[LEARNZY_META:{...}]] ให้ครบถ้วนหากยังไม่ได้ส่ง";
 
+    private static final String INCOMPLETE_REPLY_RECOVERY_PROMPT =
+            "คำตอบก่อนหน้าสั้นเกินไปหรือหยุดก่อนจบ (มีเพียงคำเกริ่นหรือแท็กไม่สมบูรณ์) "
+                    + "ให้เขียนเนื้อหา คำถาม หรือขั้นตอนที่นักเรียนขอต่อจากคำเกริ่นนั้นทันทีเป็นข้อความปกติที่สมบูรณ์ "
+                    + "(ใส่ quickQuiz เป็น null และเขียนคำถามลงในข้อความหลักโดยตรง) ห้ามหยุดแค่คำเกริ่น "
+                    + "และปิดท้ายด้วยแท็ก [[LEARNZY_META:{...}]] ที่เป็น JSON ถูกต้องครบถ้วน";
+
     boolean needsChatContinuation(String text, String finishReason) {
         return text != null && !text.isBlank() && "MAX_TOKENS".equals(finishReason);
+    }
+
+    boolean needsIncompleteReplyRecovery(String rawReply, String finishReason, String latestUserText) {
+        if (rawReply == null || rawReply.isBlank()) {
+            return false;
+        }
+        int lastTagIdx = rawReply.lastIndexOf("[LEARNZY_META:");
+        boolean hasValidQuickQuiz = false;
+        if (lastTagIdx < 0) {
+            if (findTrailingPartialMetaPrefixStart(rawReply) >= 0) {
+                return true;
+            }
+        } else {
+            int jsonStart = lastTagIdx + "[LEARNZY_META:".length();
+            int jsonEnd = findBalancedJsonEnd(rawReply, jsonStart);
+            if (jsonEnd <= jsonStart) {
+                return true;
+            }
+            int openBrace = rawReply.indexOf('{', jsonStart);
+            String jsonStr = rawReply.substring(openBrace, jsonEnd);
+            try {
+                JsonNode metaNode = objectMapper.readTree(jsonStr);
+                hasValidQuickQuiz = isValidQuickQuizNode(metaNode.path("quickQuiz"));
+            } catch (Exception ignored) {
+                return true;
+            }
+        }
+
+        String visible = stripMetaTailForContinuation(rawReply);
+        if (!hasValidQuickQuiz) {
+            String cleanQuery = latestUserText == null ? "" : latestUserText.trim().toLowerCase();
+            if (visible.length() < 20 && !isSimplePrompt(cleanQuery)) {
+                return true;
+            }
+            if ((visible.endsWith(":") || visible.endsWith("：")) && visible.length() < 120) {
+                return true;
+            }
+            if (finishReason != null && !finishReason.isBlank()
+                    && !"STOP".equals(finishReason) && !"MAX_TOKENS".equals(finishReason)
+                    && visible.length() < 40) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    String stripMetaTailForContinuation(String rawReply) {
+        if (rawReply == null || rawReply.isEmpty()) {
+            return "";
+        }
+        int idx = rawReply.indexOf("[LEARNZY_META:");
+        int start = idx >= 0
+                ? ((idx > 0 && rawReply.charAt(idx - 1) == '[') ? idx - 1 : idx)
+                : findTrailingPartialMetaPrefixStart(rawReply);
+        if (start < 0) {
+            return rawReply.trim();
+        }
+        return rawReply.substring(0, start)
+                .replaceFirst("(?s)\\s*```(?:[a-zA-Z0-9_-]+)?\\s*$", "")
+                .trim();
+    }
+
+    private void recoverIncompleteReplyIfNeeded(
+            String systemPrompt,
+            List<Object> contents,
+            StringBuilder fullReply,
+            String finishReason,
+            String latestUserText,
+            RoutingTier tier,
+            boolean preferFallbackFirst,
+            JsonNode lastUsageRoot,
+            Consumer<String> onChunk) {
+        boolean needsRecovery = needsIncompleteReplyRecovery(fullReply.toString(), finishReason, latestUserText);
+        if ((finishReason != null && !finishReason.isBlank() && !"STOP".equals(finishReason)) || needsRecovery) {
+            JsonNode usage = (lastUsageRoot == null) ? null : lastUsageRoot.path("usageMetadata");
+            long thoughtsTokens = usage == null ? -1L : usage.path("thoughtsTokenCount").asLong(-1L);
+            long candidateTokens = usage == null ? -1L : usage.path("candidatesTokenCount").asLong(-1L);
+            System.err.println("Gemini response diagnostic: finishReason="
+                    + (finishReason == null || finishReason.isBlank() ? "NONE" : finishReason)
+                    + " thoughtsTokens=" + thoughtsTokens
+                    + " candidatesTokens=" + candidateTokens
+                    + " replyLen=" + fullReply.length()
+                    + " recovery=" + needsRecovery);
+        }
+        if (!needsRecovery) {
+            return;
+        }
+        try {
+            String currentRaw = fullReply.toString();
+            boolean hadMetaTag = currentRaw.contains("[LEARNZY_META:");
+            String cleanPrefix = stripMetaTailForContinuation(currentRaw);
+            List<Object> recoveryContents = new ArrayList<>(stripFileDataParts(contents));
+            recoveryContents.add(Map.of("role", "model", "parts",
+                    List.of(Map.of("text", cleanPrefix.isEmpty() ? currentRaw : cleanPrefix))));
+            recoveryContents.add(Map.of("role", "user", "parts",
+                    List.of(Map.of("text", INCOMPLETE_REPLY_RECOVERY_PROMPT))));
+            Map<String, Object> recoveryRequest = buildChatRequestBody(
+                    systemPrompt, recoveryContents, null, 4_096, 0.3);
+            JsonNode recoveryRoot = objectMapper.readTree(
+                    generateContentWithRetry(recoveryRequest, recoveryRequest, tier, preferFallbackFirst));
+            recordUsage(recoveryRoot);
+            String recoveredText = extractChatText(recoveryRoot);
+            if (recoveredText.isBlank()) {
+                return;
+            }
+            String delta = cleanPrefix.isEmpty()
+                    ? recoveredText.stripLeading()
+                    : "\n\n" + recoveredText.stripLeading();
+            fullReply.setLength(0);
+            if (!cleanPrefix.isEmpty()) {
+                fullReply.append(cleanPrefix);
+            }
+            fullReply.append(delta);
+            if (onChunk != null && !hadMetaTag) {
+                onChunk.accept(delta);
+            }
+        } catch (Exception recError) {
+            System.err.println("Gemini incomplete reply recovery failed ("
+                    + recError.getClass().getSimpleName() + ": " + recError.getMessage()
+                    + "); keeping existing reply");
+        }
+    }
+
+    private static int findTrailingPartialMetaPrefixStart(String text) {
+        if (text == null || text.isEmpty()) {
+            return -1;
+        }
+        int lastBracket = text.lastIndexOf('[');
+        if (lastBracket < 0) {
+            return -1;
+        }
+        int start = (lastBracket > 0 && text.charAt(lastBracket - 1) == '[') ? lastBracket - 1 : lastBracket;
+        String tail = text.substring(start).stripTrailing();
+        if (tail.length() >= 3 && ("[[LEARNZY_META:".startsWith(tail) || "[LEARNZY_META:".startsWith(tail))) {
+            return start;
+        }
+        return -1;
+    }
+
+    private static int findBalancedJsonEnd(String text, int fromIndex) {
+        int openBrace = text.indexOf('{', fromIndex);
+        if (openBrace < 0) {
+            return -1;
+        }
+        String between = text.substring(fromIndex, openBrace).trim();
+        if (!between.isEmpty() && !between.matches("(?i)```(?:json)?")) {
+            return -1;
+        }
+        int depth = 0;
+        boolean inString = false;
+        boolean escape = false;
+        for (int i = openBrace; i < text.length(); i++) {
+            char ch = text.charAt(i);
+            if (inString) {
+                if (escape) {
+                    escape = false;
+                } else if (ch == '\\') {
+                    escape = true;
+                } else if (ch == '"') {
+                    inString = false;
+                }
+            } else if (ch == '"') {
+                inString = true;
+            } else if (ch == '{') {
+                depth++;
+            } else if (ch == '}') {
+                depth--;
+                if (depth == 0) {
+                    return i + 1;
+                }
+            }
+        }
+        return -1;
+    }
+
+    private static boolean isValidQuickQuizNode(JsonNode quizNode) {
+        if (quizNode == null || !quizNode.isObject()) {
+            return false;
+        }
+        String question = quizNode.path("question").asText("").trim();
+        JsonNode optsNode = quizNode.path("options");
+        if (question.isBlank() || !optsNode.isArray()) {
+            return false;
+        }
+        int validOpts = 0;
+        for (JsonNode opt : optsNode) {
+            if (!opt.asText("").trim().isBlank()) {
+                validOpts++;
+            }
+        }
+        if (validOpts < 2) {
+            return false;
+        }
+        int idx = quizNode.has("correctIndex")
+                ? quizNode.path("correctIndex").asInt(-1)
+                : quizNode.path("correct_index").asInt(-1);
+        return idx >= 0 && idx < Math.min(4, validOpts);
     }
 
     private void requireApiKey() {

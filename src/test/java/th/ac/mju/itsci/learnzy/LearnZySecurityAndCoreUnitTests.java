@@ -344,6 +344,37 @@ class LearnZySecurityAndCoreUnitTests {
         assertEquals(HttpStatus.FORBIDDEN, denied.getStatusCode());
     }
 
+    @Test
+    void chatbotExtractAndStripMetaPreservesTrailingTextWhenClosingBracketsOmittedAndSupportsSnakeCaseQuizIndex() {
+        ChatbotController controller = new ChatbotController(
+                mock(ClassroomRepository.class),
+                mock(ClassroomStudentRepository.class),
+                mock(CourseMaterialRepository.class),
+                mock(GeminiService.class),
+                mock(MaterialIngestionService.class),
+                mock(AiPersonaRepository.class),
+                mock(FaqCacheEntryRepository.class),
+                mock(TutorChatMessageRepository.class),
+                mock(StudentActivityRepository.class),
+                mock(StudentGoalItemRepository.class),
+                new BehaviorRiskService(),
+                new RateLimitService(),
+                mock(AuthService.class),
+                objectMapper);
+
+        String raw = "Step 1: เริ่มจากสูตรหลัก\n[LEARNZY_META:{\"topic\":\"แรง\",\"masteryDelta\":5,\"quickQuiz\":{\"question\":\"ข้อใดถูกต้อง\",\"options\":[\"ก. แรงเสียดทาน\",\"ข. แรงโน้มถ่วง\"],\"correct_index\":1}}ลองคำนวณต่อดูนะครับ";
+        Object parsed = ReflectionTestUtils.invokeMethod(controller, "extractAndStripMeta", raw);
+        assertNotNull(parsed);
+        String cleanReply = ReflectionTestUtils.invokeMethod(parsed, "cleanReply");
+        assertNotNull(cleanReply);
+        assertTrue(cleanReply.contains("Step 1: เริ่มจากสูตรหลัก"));
+        assertTrue(cleanReply.contains("ลองคำนวณต่อดูนะครับ"));
+        assertEquals("แรง", ReflectionTestUtils.invokeMethod(parsed, "topic"));
+        ChatbotController.QuickQuizData quiz = ReflectionTestUtils.invokeMethod(parsed, "quickQuiz");
+        assertNotNull(quiz);
+        assertEquals(1, quiz.correctIndex());
+    }
+
     // --- 7. GeminiService ---
 
     @Test

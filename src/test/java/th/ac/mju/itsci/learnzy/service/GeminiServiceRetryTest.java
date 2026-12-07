@@ -210,6 +210,123 @@ class GeminiServiceRetryTest {
         assertTrue(!requestBodies.get(requestBodies.size() - 1).contains("fileData"));
     }
 
+    @Test
+    @SuppressWarnings("unchecked")
+    void streamChatbotRecoversWhenModelStopsAfterBriefAcknowledgmentStub() throws Exception {
+        String sseBody = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ยินดีครับ\"}]},\"finishReason\":\"STOP\"}]}\n\n"
+                + "data: [DONE]\n\n";
+        HttpClient mockStreamingClient = mock(HttpClient.class);
+        HttpResponse<InputStream> streamResp = sseStreamResponse(sseBody);
+        when(mockStreamingClient.send(any(HttpRequest.class), any(HttpResponse.BodyHandler.class)))
+                .thenReturn(streamResp);
+
+        List<String> requestBodies = new ArrayList<>();
+        RestClient mockRestClient = restClientCapturingBodies(requestBodies, """
+                {
+                  "candidates": [
+                    {
+                      "content": { "parts": [ { "text": "Step 1: ลองคิดตามนะครับ\\nถ้ามวลเพิ่มเป็น 2 เท่า แรงเสียดทานสถิตสูงสุดจะเป็นอย่างไร?\\n[[LEARNZY_META:{\\"topic\\":\\"แรง\\",\\"masteryDelta\\":0,\\"hintLevel\\":0,\\"selfSolved\\":false,\\"aiRiskFlag\\":\\"NONE\\",\\"aiRiskNote\\":\\"\\",\\"quickQuiz\\":null,\\"suggestedActions\\":[\\"HINT\\"]}]]" } ] },
+                      "finishReason": "STOP"
+                    }
+                  ]
+                }
+                """);
+
+        GeminiService service = createService(mockRestClient, mockRestClient, mockStreamingClient);
+        List<String> streamedChunks = new ArrayList<>();
+        List<Object> contents = List.of(Map.of(
+                "role", "user",
+                "parts", List.of(
+                        Map.of("text", "ช่วยตั้งคำถามทดสอบความเข้าใจในบทเรียนนี้ให้หน่อย 1 คำถาม"),
+                        Map.of("fileData", Map.of(
+                                "mimeType", "application/pdf",
+                                "fileUri", "https://generativelanguage.googleapis.com/v1beta/files/lesson-doc")))));
+
+        GeminiService.ChatGenerationResult result = service.streamChatbotRouted(
+                "คุณคือผู้ช่วยสอนฟิสิกส์",
+                contents,
+                "ช่วยตั้งคำถามทดสอบความเข้าใจในบทเรียนนี้ให้หน่อย 1 คำถาม",
+                streamedChunks::add);
+
+        assertTrue(result.reply().contains("ยินดีครับ"));
+        assertTrue(result.reply().contains("แรงเสียดทานสถิตสูงสุดจะเป็นอย่างไร?"));
+        assertEquals(1, requestBodies.size());
+        assertTrue(!requestBodies.get(0).contains("fileData"));
+        assertTrue(streamedChunks.stream().anyMatch(c -> c.contains("แรงเสียดทานสถิตสูงสุดจะเป็นอย่างไร?")));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void streamChatbotRecoversWhenMetaQuickQuizJsonIsTruncated() throws Exception {
+        String sseBody = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ยินดีครับ\\n[[LEARNZY_META:{\\\"topic\\\":\\\"แรง\\\",\\\"quickQuiz\\\":{\\\"question\\\":\\\"ข้อใด\"}]},\"finishReason\":\"STOP\"}]}\n\n"
+                + "data: [DONE]\n\n";
+        HttpClient mockStreamingClient = mock(HttpClient.class);
+        HttpResponse<InputStream> streamResp = sseStreamResponse(sseBody);
+        when(mockStreamingClient.send(any(HttpRequest.class), any(HttpResponse.BodyHandler.class)))
+                .thenReturn(streamResp);
+
+        List<String> requestBodies = new ArrayList<>();
+        RestClient mockRestClient = restClientCapturingBodies(requestBodies, """
+                {
+                  "candidates": [
+                    {
+                      "content": { "parts": [ { "text": "Step 1: คำถามทบทวน\\nเหตุใดแรงเสียดทานจึงมีทิศตรงข้ามกับการเคลื่อนที่สัมพัทธ์?\\n[[LEARNZY_META:{\\"topic\\":\\"แรง\\",\\"masteryDelta\\":0,\\"hintLevel\\":0,\\"selfSolved\\":false,\\"aiRiskFlag\\":\\"NONE\\",\\"aiRiskNote\\":\\"\\",\\"quickQuiz\\":null,\\"suggestedActions\\":[\\"HINT\\"]}]]" } ] },
+                      "finishReason": "STOP"
+                    }
+                  ]
+                }
+                """);
+
+        GeminiService service = createService(mockRestClient, mockRestClient, mockStreamingClient);
+        GeminiService.ChatGenerationResult result = service.streamChatbotRouted(
+                "คุณคือผู้ช่วยสอนฟิสิกส์",
+                List.of(Map.of("role", "user", "parts", List.of(Map.of("text", "ช่วยตั้งคำถามทดสอบความเข้าใจในบทเรียนนี้ให้หน่อย 1 คำถาม")))),
+                "ช่วยตั้งคำถามทดสอบความเข้าใจในบทเรียนนี้ให้หน่อย 1 คำถาม",
+                chunk -> { });
+
+        assertEquals(1, requestBodies.size());
+        assertTrue(result.reply().contains("ยินดีครับ"));
+        assertTrue(result.reply().contains("เหตุใดแรงเสียดทานจึงมีทิศตรงข้ามกับการเคลื่อนที่สัมพัทธ์?"));
+        assertTrue(!result.reply().contains("\"question\":\"ข้อใด"));
+    }
+
+    @Test
+    void extractChatTextSkipsThoughtPartsAndPreservesWhitespaceChunks() throws Exception {
+        ObjectMapper mapper = new ObjectMapper();
+        GeminiService service = new GeminiService(mapper);
+
+        var mixedRoot = mapper.readTree("""
+                {
+                  "candidates": [
+                    {
+                      "content": {
+                        "parts": [
+                          { "text": "internal chain of thought", "thought": true },
+                          { "text": "คำตอบที่ถูกต้อง" }
+                        ]
+                      }
+                    }
+                  ]
+                }
+                """);
+        assertEquals("คำตอบที่ถูกต้อง", service.extractChatText(mixedRoot));
+
+        var newlineRoot = mapper.readTree("""
+                {
+                  "candidates": [
+                    {
+                      "content": {
+                        "parts": [
+                          { "text": "\\n" }
+                        ]
+                      }
+                    }
+                  ]
+                }
+                """);
+        assertEquals("\n", service.extractChatText(newlineRoot));
+    }
+
     private GeminiService createService(RestClient restClient, RestClient cacheClient, HttpClient streamingClient) {
         GeminiService service = new GeminiService(new ObjectMapper(), restClient, cacheClient, streamingClient);
         ReflectionTestUtils.setField(service, "apiKey", "test-api-key");
@@ -316,6 +433,54 @@ class GeminiServiceRetryTest {
                 return headers;
             }
         };
+    }
+
+    @SuppressWarnings("unchecked")
+    private HttpResponse<InputStream> sseStreamResponse(String sseBody) {
+        HttpResponse<InputStream> response = mock(HttpResponse.class);
+        when(response.statusCode()).thenReturn(200);
+        when(response.body()).thenReturn(new ByteArrayInputStream(sseBody.getBytes(StandardCharsets.UTF_8)));
+        return response;
+    }
+
+    private RestClient restClientCapturingBodies(List<String> requestBodies, String responseJson) {
+        ClientHttpRequestFactory factory = (uri, httpMethod) -> new ClientHttpRequest() {
+            private final HttpHeaders headers = new HttpHeaders();
+            private final Map<String, Object> attributes = new HashMap<>();
+            private final ByteArrayOutputStream body = new ByteArrayOutputStream();
+
+            @Override
+            public HttpMethod getMethod() {
+                return httpMethod;
+            }
+
+            @Override
+            public URI getURI() {
+                return uri;
+            }
+
+            @Override
+            public Map<String, Object> getAttributes() {
+                return attributes;
+            }
+
+            @Override
+            public HttpHeaders getHeaders() {
+                return headers;
+            }
+
+            @Override
+            public OutputStream getBody() {
+                return body;
+            }
+
+            @Override
+            public ClientHttpResponse execute() {
+                requestBodies.add(body.toString(StandardCharsets.UTF_8));
+                return jsonOkResponse(responseJson);
+            }
+        };
+        return RestClient.builder().requestFactory(factory).build();
     }
 
     private ClientHttpResponse jsonOkResponse(String json) {
