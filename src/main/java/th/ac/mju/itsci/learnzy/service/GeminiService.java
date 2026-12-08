@@ -891,6 +891,7 @@ public class GeminiService {
             "คำตอบก่อนหน้าสั้นเกินไปหรือหยุดก่อนจบ (มีเพียงคำเกริ่นหรือแท็กไม่สมบูรณ์) "
                     + "ให้เขียนเนื้อหา คำถาม หรือขั้นตอนที่นักเรียนขอต่อจากคำเกริ่นนั้นทันทีเป็นข้อความปกติที่สมบูรณ์ "
                     + "(ใส่ quickQuiz เป็น null และเขียนคำถามลงในข้อความหลักโดยตรง) ห้ามหยุดแค่คำเกริ่น "
+                    + "ห้ามเฉลยคำตอบสุดท้ายแทนนักเรียนเด็ดขาด "
                     + "และปิดท้ายด้วยแท็ก [[LEARNZY_META:{...}]] ที่เป็น JSON ถูกต้องครบถ้วน";
 
     boolean needsChatContinuation(String text, String finishReason) {
@@ -901,17 +902,23 @@ public class GeminiService {
         if (rawReply == null || rawReply.isBlank()) {
             return false;
         }
+        String visible = stripMetaTailForContinuation(rawReply);
+        boolean visibleIncomplete = visible.length() < 40
+                || hasUnclosedBold(visible)
+                || hasDanglingTrailingLine(visible)
+                || visible.endsWith(":")
+                || visible.endsWith("：");
         int lastTagIdx = rawReply.lastIndexOf("[LEARNZY_META:");
         boolean hasValidQuickQuiz = false;
         if (lastTagIdx < 0) {
             if (findTrailingPartialMetaPrefixStart(rawReply) >= 0) {
-                return true;
+                return visibleIncomplete;
             }
         } else {
             int jsonStart = lastTagIdx + "[LEARNZY_META:".length();
             int jsonEnd = findBalancedJsonEnd(rawReply, jsonStart);
             if (jsonEnd <= jsonStart) {
-                return true;
+                return visibleIncomplete;
             }
             int openBrace = rawReply.indexOf('{', jsonStart);
             String jsonStr = rawReply.substring(openBrace, jsonEnd);
@@ -919,11 +926,10 @@ public class GeminiService {
                 JsonNode metaNode = objectMapper.readTree(jsonStr);
                 hasValidQuickQuiz = isValidQuickQuizNode(metaNode.path("quickQuiz"));
             } catch (Exception ignored) {
-                return true;
+                return visibleIncomplete;
             }
         }
 
-        String visible = stripMetaTailForContinuation(rawReply);
         if (lastTagIdx < 0) {
             if (finishReason != null && !finishReason.isBlank()
                     && !"STOP".equals(finishReason) && !"MAX_TOKENS".equals(finishReason)) {

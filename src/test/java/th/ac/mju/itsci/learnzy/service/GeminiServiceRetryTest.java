@@ -291,6 +291,32 @@ class GeminiServiceRetryTest {
     }
 
     @Test
+    @SuppressWarnings("unchecked")
+    void streamChatbotSkipsRecoveryWhenCompleteReplyHasTruncatedMetaTail() throws Exception {
+        String completeTutorText = "ลองนึกดูว่าเลขอะไรที่คูณกันเองแล้วได้ 100 นะครับ แล้วพิมพ์คำตอบมาบอกพี่ LZ อีกรอบได้เลยครับ";
+        String sseBody = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\""
+                + completeTutorText + "\\n[[LEARNZY_META:{\\\"topic\\\":\\\"แรง\\\",\\\"quickQuiz\\\":null\"}]},\"finishReason\":\"STOP\"}]}\n\n"
+                + "data: [DONE]\n\n";
+        HttpClient mockStreamingClient = mock(HttpClient.class);
+        HttpResponse<InputStream> streamResp = sseStreamResponse(sseBody);
+        when(mockStreamingClient.send(any(HttpRequest.class), any(HttpResponse.BodyHandler.class)))
+                .thenReturn(streamResp);
+
+        List<String> requestBodies = new ArrayList<>();
+        RestClient mockRestClient = restClientCapturingBodies(requestBodies, VALID_GEMINI_JSON);
+
+        GeminiService service = createService(mockRestClient, mockRestClient, mockStreamingClient);
+        GeminiService.ChatGenerationResult result = service.streamChatbotRouted(
+                "คุณคือผู้ช่วยสอนฟิสิกส์",
+                List.of(Map.of("role", "user", "parts", List.of(Map.of("text", "100")))),
+                "100",
+                chunk -> { });
+
+        assertEquals(0, requestBodies.size());
+        assertTrue(result.reply().contains(completeTutorText));
+    }
+
+    @Test
     void extractChatTextSkipsThoughtPartsAndPreservesWhitespaceChunks() throws Exception {
         ObjectMapper mapper = new ObjectMapper();
         GeminiService service = new GeminiService(mapper);

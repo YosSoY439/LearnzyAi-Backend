@@ -1220,6 +1220,8 @@ class LearnZyFeatureTests {
                         assertTrue(prompt.contains("แรงเสียดทานสถิตสูงสุด"));
                         assertTrue(prompt.contains("Core Curriculum First"));
                         assertTrue(prompt.contains("suggestedQuestions"));
+                        assertTrue(prompt.contains("ตัวอย่างใกล้ตัวแบบง่าย ๆ"));
+                        assertTrue(prompt.contains("ย่อหน้าสุดท้ายเสมอ"));
 
                         // 3. ตรวจ Curriculum Presets มีอย่างน้อย 7 รายการ (รวมเคมีและระดับอุดมศึกษา)
                         // พร้อม coreProblemSet
@@ -1610,6 +1612,15 @@ class LearnZyFeatureTests {
                                 "แล้วต่างจากแรงจลน์ยังไงครับ", "NORMAL", false);
                 assertNotNull(gentleNudgeDirective);
                 assertTrue(gentleNudgeDirective.contains("จังหวะเหมาะ"));
+                String strongCheckpointDirective = ReflectionTestUtils.invokeMethod(
+                                ChatbotController.class, "buildQuickQuizCadenceDirective",
+                                List.of(
+                                                new ChatbotController.ChatTurn("assistant", "รอบที่ 1"),
+                                                new ChatbotController.ChatTurn("assistant", "รอบที่ 2"),
+                                                new ChatbotController.ChatTurn("assistant", "รอบที่ 3")),
+                                "เข้าใจแล้วครับ ข้อต่อไปเลยไหม", "NORMAL", false);
+                assertNotNull(strongCheckpointDirective);
+                assertTrue(strongCheckpointDirective.contains("ก่อนขยับไปหัวข้อใหม่"));
                 String bossModeDirective = ReflectionTestUtils.invokeMethod(
                                 ChatbotController.class, "buildQuickQuizCadenceDirective",
                                 List.of(), "ขอควิซทวนความเข้าใจหน่อย", "BOSS", false);
