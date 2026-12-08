@@ -1640,6 +1640,29 @@ class LearnZyFeatureTests {
                 assertEquals(List.of(4), citedPageOnly.get(0).get("pages"));
 
                 @SuppressWarnings("unchecked")
+                List<Map<String, Object>> suppressedNonDoc = (List<Map<String, Object>>) ReflectionTestUtils.invokeMethod(
+                                ChatbotController.class, "filterReferencedSources",
+                                sampleSources, "แรงลัพธ์เป็นศูนย์ (จากเอกสารหน้า 4)",
+                                "กฎข้อที่ 1 ของนิวตันคืออะไร", false);
+                assertNotNull(suppressedNonDoc);
+                assertTrue(suppressedNonDoc.isEmpty());
+
+                assertEquals("กฎข้อที่ 1 ของนิวตันคือความเฉื่อย",
+                                ReflectionTestUtils.invokeMethod(ChatbotController.class, "stripAccidentalDocCitations",
+                                                "กฎข้อที่ 1 ของนิวตันคือความเฉื่อย (จากเอกสารหน้า 6)", false));
+                assertEquals("กฎข้อที่ 1 ของนิวตันคือความเฉื่อย (จากเอกสารหน้า 6)",
+                                ReflectionTestUtils.invokeMethod(ChatbotController.class, "stripAccidentalDocCitations",
+                                                "กฎข้อที่ 1 ของนิวตันคือความเฉื่อย (จากเอกสารหน้า 6)", true));
+
+                @SuppressWarnings("unchecked")
+                List<Map<String, Object>> englishPageQuery = (List<Map<String, Object>>) ReflectionTestUtils.invokeMethod(
+                                ChatbotController.class, "filterReferencedSources",
+                                sampleSources, "อธิบายหัวข้อในหน้านี้แล้วครับ",
+                                "explain page 4 please", true);
+                assertNotNull(englishPageQuery);
+                assertEquals(2, englishPageQuery.size());
+
+                @SuppressWarnings("unchecked")
                 List<Map<String, Object>> docOverviewCapped = (List<Map<String, Object>>) ReflectionTestUtils.invokeMethod(
                                 ChatbotController.class, "filterReferencedSources",
                                 sampleSources, "ภาพรวมบทเรียนจากสไลด์มี 3 หัวข้อหลักครับ",
@@ -1727,9 +1750,14 @@ class LearnZyFeatureTests {
                                 ChatbotController.class, "computeHybridScore", 0.0, unrelatedLex, false);
                 assertTrue(hybridTargetNoVec > hybridOtherNoVec);
 
-                // 4. isSlideOrDocumentQuery: true for broad overview, false for specific topic question
+                // 4. isSlideOrDocumentQuery: true only for broad document/slide overview, false for general curriculum overview or specific topic
                 assertEquals(Boolean.TRUE, ReflectionTestUtils.invokeMethod(
                                 ChatbotController.class, "isSlideOrDocumentQuery", "สรุปเนื้อหาจากสไลด์วันนี้"));
+                assertEquals(Boolean.FALSE, ReflectionTestUtils.invokeMethod(
+                                ChatbotController.class, "isSlideOrDocumentQuery",
+                                "ช่วยปูพื้นฐานและสรุปภาพรวมเรื่องสำคัญของวิชาวิทยาศาสตร์ ม.4"));
+                assertEquals(Boolean.FALSE, ReflectionTestUtils.invokeMethod(
+                                ChatbotController.class, "isSlideOrDocumentQuery", "สรุปภาพรวมบทเรียนหน่อยครับ"));
                 assertEquals(Boolean.FALSE, ReflectionTestUtils.invokeMethod(
                                 ChatbotController.class, "isSlideOrDocumentQuery", "สรุปเนื้อหาแรงเสียดทาน"));
                 assertEquals(Boolean.FALSE, ReflectionTestUtils.invokeMethod(

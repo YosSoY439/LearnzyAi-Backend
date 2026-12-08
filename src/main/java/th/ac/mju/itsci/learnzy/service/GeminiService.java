@@ -57,6 +57,7 @@ public class GeminiService {
 
     private static final int MAX_CONTENT_ATTEMPTS = 4;
     private static final int FALLBACK_MODEL_FIRST_ATTEMPT = 1;
+    private static final double CHAT_TEMPERATURE = 0.50;
     private static final List<String> EMERGENCY_FALLBACK_URLS = List.of(
             "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent",
             "https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-lite-latest:generateContent"
@@ -356,9 +357,9 @@ public class GeminiService {
         String cachedContentName = preferFallbackFirst ? null : tryResolveContextCache(preferredUrl, systemPrompt);
         boolean usedContextCache = cachedContentName != null;
 
-        Map<String, Object> inlineRequestBody = buildChatRequestBody(systemPrompt, contents, null, 8_192, 0.35);
+        Map<String, Object> inlineRequestBody = buildChatRequestBody(systemPrompt, contents, null, 8_192, CHAT_TEMPERATURE);
         Map<String, Object> primaryRequestBody = usedContextCache
-                ? buildChatRequestBody(systemPrompt, contents, cachedContentName, 8_192, 0.35)
+                ? buildChatRequestBody(systemPrompt, contents, cachedContentName, 8_192, CHAT_TEMPERATURE)
                 : inlineRequestBody;
 
         try {
@@ -379,7 +380,7 @@ public class GeminiService {
                             + "); retrying with extracted text context only");
                     List<Object> textOnlyContents = stripFileDataParts(contents);
                     Map<String, Object> textOnlyBody = buildChatRequestBody(
-                            systemPrompt, textOnlyContents, null, 8_192, 0.35);
+                            systemPrompt, textOnlyContents, null, 8_192, CHAT_TEMPERATURE);
                     usedContextCache = false;
                     rawResponse = generateContentWithRetry(
                             textOnlyBody, textOnlyBody, tier, preferFallbackFirst);
@@ -520,7 +521,7 @@ public class GeminiService {
 
         String cachedContentName = tryResolveContextCache(targetUrl, systemPrompt);
         boolean usedContextCache = cachedContentName != null;
-        Map<String, Object> requestBody = buildChatRequestBody(systemPrompt, contents, cachedContentName, 8_192, 0.35);
+        Map<String, Object> requestBody = buildChatRequestBody(systemPrompt, contents, cachedContentName, 8_192, CHAT_TEMPERATURE);
 
         boolean emittedAnyChunk = false;
         try {

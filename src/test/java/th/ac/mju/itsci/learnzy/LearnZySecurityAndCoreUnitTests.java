@@ -163,6 +163,11 @@ class LearnZySecurityAndCoreUnitTests {
                 MathTextSanitizer.sanitize("ราคา $50.50, ลดเหลือ $40.00 และค่าส่ง $100บาท"));
         assertEquals("ใช้ Sigma notation และ ΣF = ma",
                 MathTextSanitizer.sanitize("ใช้ Sigma notation และ Sigma F = ma"));
+        assertEquals("ΣF = 0", MathTextSanitizer.sanitize("\\Sigma F = 0"));
+        assertEquals("a = ΣF / m", MathTextSanitizer.sanitize("a = \\Sigma F / m"));
+        assertEquals("ΣF", MathTextSanitizer.sanitize("\\ΣF"));
+        assertEquals("(ΣF = 0) และ Δt", MathTextSanitizer.sanitize("(\\ΣF = 0) และ \\Δt"));
+        assertEquals("Λ, Φ, Π, Γ, Θ", MathTextSanitizer.sanitize("\\Lambda, \\Phi, \\Pi, \\Gamma, \\Theta"));
         assertEquals("fₘₐₓ, F_drag และ ω₀", MathTextSanitizer.sanitize("f_{max}, F_{drag} และ ω_0"));
     }
 
@@ -478,6 +483,138 @@ class LearnZySecurityAndCoreUnitTests {
         String followUpPrompt = ReflectionTestUtils.invokeMethod(preparedFollowUp, "systemPrompt");
         assertNotNull(followUpPrompt);
         assertTrue(followUpPrompt.contains("รอบนี้ต้องใส่ quickQuiz: null เสมอ"));
+        assertTrue(followUpPrompt.contains("ห้ามใช้ blockquote"));
+        assertFalse(followUpPrompt.contains("ใช้ `> ` นำหน้าคำถามชวนคิดเด่น ๆ ได้"));
+        assertFalse(followUpPrompt.contains("ระบุ `(จากเอกสารหน้า X)`"));
+    }
+
+    @Test
+    void chatbotDefaultsToGeneralKnowledgeAndOnlyCitesDocumentsOnExplicitDocQueries() {
+        ClassroomRepository classroomRepo = mock(ClassroomRepository.class);
+        ClassroomStudentRepository enrollmentRepo = mock(ClassroomStudentRepository.class);
+        CourseMaterialRepository materialRepo = mock(CourseMaterialRepository.class);
+        GeminiService geminiService = mock(GeminiService.class);
+        TutorChatMessageRepository chatRepo = mock(TutorChatMessageRepository.class);
+        StudentActivityRepository activityRepo = mock(StudentActivityRepository.class);
+        AuthService authService = mock(AuthService.class);
+
+        Classroom room = new Classroom();
+        room.setId(88L);
+        room.setSubjectName("วิทยาศาสตร์");
+        room.setGradeLevel("ม.4");
+        room.setScaffoldingLevel(2);
+        when(classroomRepo.findById(88L)).thenReturn(Optional.of(room));
+        when(enrollmentRepo.existsByClassroomIdAndStudentId(88L, 60L)).thenReturn(true);
+        when(authService.findTeacherDisplayNameByUserId(any())).thenReturn("ครูวิทย์");
+        when(chatRepo.findTop60ByStudentIdAndClassroomIdOrderByCreatedAtDesc(60L, 88L)).thenReturn(List.of());
+        when(chatRepo.findTop120ByClassroomIdAndRoleAndCreatedAtAfterOrderByCreatedAtDesc(any(), any(), any()))
+                .thenReturn(List.of());
+        when(activityRepo.findFirstByStudentIdAndClassroomId(60L, 88L)).thenReturn(Optional.empty());
+        when(geminiService.generateQueryEmbedding(anyString(), anyInt())).thenReturn(List.of());
+
+        CourseMaterial mat = new CourseMaterial();
+        mat.setId(1L);
+        mat.setClassroom(room);
+        mat.setFileName("newton-laws.pdf");
+        mat.setPageNumber(6);
+        mat.setContentChunk("กฎข้อที่ 1 ของนิวตัน กฎของความเฉื่อย เมื่อแรงลัพธ์เป็นศูนย์ วัตถุจะรักษาสภาพเดิม ".repeat(8));
+        mat.setGeminiFileUri("https://generativelanguage.googleapis.com/v1beta/files/newton-pdf");
+        when(materialRepo.findByClassroomId(88L)).thenReturn(List.of(mat));
+
+        ChatbotController controller = new ChatbotController(
+                classroomRepo,
+                enrollmentRepo,
+                materialRepo,
+                geminiService,
+                mock(MaterialIngestionService.class),
+                mock(AiPersonaRepository.class),
+                mock(FaqCacheEntryRepository.class),
+                chatRepo,
+                activityRepo,
+                mock(StudentGoalItemRepository.class),
+                new BehaviorRiskService(),
+                new RateLimitService(),
+                authService,
+                objectMapper);
+
+        UserAccount student = user(60L, "STUDENT", "โรงเรียน ก");
+        student.setDisplayName("น้องเก้า");
+        when(authService.requireUser("Bearer stu60", "STUDENT", "TEACHER", "ADMIN")).thenReturn(student);
+
+        // 1. General-knowledge overview: no [file · หน้า X], no PDF binary, strips accidental (จากเอกสารหน้า 6), hides referencedSources
+        ChatbotController.ChatRequest generalReq = new ChatbotController.ChatRequest(
+                List.of(new ChatbotController.ChatTurn("user",
+                        "ช่วยปูพื้นฐานและสรุปภาพรวมเรื่องสำคัญของวิชาวิทยาศาสตร์ ม.4 หน่อยครับ")),
+                88L, "", "น้องเก้า", "ม.4", 10, false, 0, 5, 5, 0, 0, 0, 5, null, "NORMAL", 0, 0, false);
+        when(geminiService.askChatbotRouted(anyString(), any(), anyString()))
+                .thenReturn(new GeminiService.ChatGenerationResult(
+                        "กฎข้อที่ 1 ของนิวตันคือแรงลัพธ์เป็นศูนย์ (จากเอกสารหน้า 6)\n[[LEARNZY_META:{\"topic\":\"การเคลื่อนที่และแรง\",\"masteryDelta\":0}]]",
+                        "STANDARD", false));
+
+        Map<String, Object> generalRes = controller.chat("Bearer stu60", generalReq);
+        ArgumentCaptor<String> generalPromptCaptor = ArgumentCaptor.forClass(String.class);
+        @SuppressWarnings("unchecked")
+        ArgumentCaptor<List<Object>> generalContentsCaptor = ArgumentCaptor.forClass(List.class);
+        verify(geminiService).askChatbotRouted(generalPromptCaptor.capture(), generalContentsCaptor.capture(), anyString());
+
+        String generalPrompt = generalPromptCaptor.getValue();
+        assertFalse(generalPrompt.contains("[newton-laws.pdf · หน้า 6]"));
+        assertFalse(generalPrompt.contains("ใช้ `> ` นำหน้าคำถามชวนคิดเด่น ๆ ได้"));
+        assertTrue(generalPrompt.contains("ห้ามใช้ blockquote"));
+        assertFalse(generalContentsCaptor.getValue().toString().contains("fileData"));
+        assertEquals("กฎข้อที่ 1 ของนิวตันคือแรงลัพธ์เป็นศูนย์", generalRes.get("reply"));
+        assertEquals(List.of(), generalRes.get("referencedSources"));
+
+        // 2. Short reply / quickQuiz answer (even if option text contains "ข้อ 1"): skips material injection & doc citations
+        Object shortPrepared = ReflectionTestUtils.invokeMethod(controller, "prepareChat", student,
+                new ChatbotController.ChatRequest(
+                        List.of(new ChatbotController.ChatTurn("user", "อยู่กับที่")),
+                        88L, "", "น้องเก้า", "ม.4", 10, false, 0, 2, 2, 0, 0, 0, 2, null, "NORMAL", 0, 0, false));
+        assertNotNull(shortPrepared);
+        String shortPrompt = ReflectionTestUtils.invokeMethod(shortPrepared, "systemPrompt");
+        assertNotNull(shortPrompt);
+        assertFalse(shortPrompt.contains("กฎของความเฉื่อย"));
+
+        reset(geminiService);
+        when(geminiService.generateQueryEmbedding(anyString(), anyInt())).thenReturn(List.of());
+        when(geminiService.askChatbotRouted(anyString(), any(), anyString()))
+                .thenReturn(new GeminiService.ChatGenerationResult(
+                        "ใช่เลยครับ วัตถุรักษาสภาพเดิมตามกฎข้อ 1 (จากเอกสารหน้า 6)\n[[LEARNZY_META:{\"topic\":\"การเคลื่อนที่และแรง\",\"masteryDelta\":10,\"selfSolved\":true}]]",
+                        "STANDARD", false));
+        Map<String, Object> quizAnsRes = controller.chat("Bearer stu60",
+                new ChatbotController.ChatRequest(
+                        List.of(new ChatbotController.ChatTurn("user", "ตอบ: ก. กฎข้อ 1")),
+                        88L, "", "น้องเก้า", "ม.4", 10, false, 0, 2, 2, 0, 0, 0, 2, null, "NORMAL", 0, 0, true));
+        ArgumentCaptor<String> quizAnsPromptCaptor = ArgumentCaptor.forClass(String.class);
+        verify(geminiService).askChatbotRouted(quizAnsPromptCaptor.capture(), any(), anyString());
+        assertFalse(quizAnsPromptCaptor.getValue().contains("[newton-laws.pdf · หน้า 6]"));
+        assertFalse(quizAnsPromptCaptor.getValue().contains("กฎของความเฉื่อย"));
+        assertEquals("ใช่เลยครับ วัตถุรักษาสภาพเดิมตามกฎข้อ 1", quizAnsRes.get("reply"));
+        assertEquals(List.of(), quizAnsRes.get("referencedSources"));
+
+        // 3. Explicit document query: includes [file · หน้า 6], keeps citation, returns matched referencedSources
+        reset(geminiService);
+        when(geminiService.generateQueryEmbedding(anyString(), anyInt())).thenReturn(List.of());
+        when(geminiService.askChatbotRouted(anyString(), any(), anyString()))
+                .thenReturn(new GeminiService.ChatGenerationResult(
+                        "จากสไลด์กฎข้อที่ 1 กล่าวเรื่องความเฉื่อยครับ (จากเอกสารหน้า 6)\n[[LEARNZY_META:{\"topic\":\"การเคลื่อนที่และแรง\",\"masteryDelta\":0}]]",
+                        "STANDARD", false));
+
+        ChatbotController.ChatRequest docReq = new ChatbotController.ChatRequest(
+                List.of(new ChatbotController.ChatTurn("user", "ช่วยอธิบายเนื้อหาในสไลด์หน้า 6 หน่อยครับ")),
+                88L, "", "น้องเก้า", "ม.4", 10, false, 0, 5, 5, 0, 0, 0, 5, null, "NORMAL", 0, 0, false);
+        Map<String, Object> docRes = controller.chat("Bearer stu60", docReq);
+        ArgumentCaptor<String> docPromptCaptor = ArgumentCaptor.forClass(String.class);
+        verify(geminiService).askChatbotRouted(docPromptCaptor.capture(), any(), anyString());
+
+        assertTrue(docPromptCaptor.getValue().contains("[newton-laws.pdf · หน้า 6]"));
+        assertTrue(String.valueOf(docRes.get("reply")).contains("(จากเอกสารหน้า 6)"));
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> docSources = (List<Map<String, Object>>) docRes.get("referencedSources");
+        assertNotNull(docSources);
+        assertEquals(1, docSources.size());
+        assertEquals("newton-laws.pdf", docSources.get(0).get("fileName"));
+        assertEquals(List.of(6), docSources.get(0).get("pages"));
     }
 
     // --- 7. GeminiService ---

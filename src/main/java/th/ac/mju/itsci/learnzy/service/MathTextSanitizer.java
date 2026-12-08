@@ -29,7 +29,13 @@ public final class MathTextSanitizer {
     private static final Map<String, String> LATEX_SYMBOLS = new LinkedHashMap<>();
     static {
         LATEX_SYMBOLS.put("\\sum", "Σ");
+        LATEX_SYMBOLS.put("\\Sigma", "Σ");
         LATEX_SYMBOLS.put("\\Delta", "Δ");
+        LATEX_SYMBOLS.put("\\Lambda", "Λ");
+        LATEX_SYMBOLS.put("\\Phi", "Φ");
+        LATEX_SYMBOLS.put("\\Pi", "Π");
+        LATEX_SYMBOLS.put("\\Gamma", "Γ");
+        LATEX_SYMBOLS.put("\\Theta", "Θ");
         LATEX_SYMBOLS.put("\\delta", "δ");
         LATEX_SYMBOLS.put("\\mu", "μ");
         LATEX_SYMBOLS.put("\\theta", "θ");
@@ -86,7 +92,8 @@ public final class MathTextSanitizer {
     private static final Pattern SUB_SINGLE_PATTERN = Pattern.compile("(?<![A-Za-z0-9_])([A-Za-zμΣΔθωλραβτφσε])_([0-9a-zA-Z])(?![A-Za-z0-9_])");
     private static final Pattern SUP_BRACE_PATTERN = Pattern.compile("\\^\\{([^{}]+)\\}");
     private static final Pattern SUP_MULTI_PATTERN = Pattern.compile("\\^(-?[0-9]+|n)(?![A-Za-z0-9])");
-    private static final Pattern SIGMA_F_PATTERN = Pattern.compile("\\bSigma\\s*F\\b");
+    private static final Pattern SIGMA_F_PATTERN = Pattern.compile("(?:\\bSigma|Σ)\\s*F\\b");
+    private static final Pattern STRAY_BACKSLASH_GREEK_PATTERN = Pattern.compile("\\\\([ΣΔ])");
     private static final Pattern SIGMA_VAR_PATTERN = Pattern.compile("\\bSigma\\s+(?=[A-Za-zτΔθ](?![A-Za-z]))");
     private static final Pattern DELTA_VAR_PATTERN = Pattern.compile("\\bDelta\\s*([tvxpsEVTP])\\b");
     private static final Pattern MU_S_PATTERN = Pattern.compile("\\bmu_?s\\b");
@@ -156,6 +163,7 @@ public final class MathTextSanitizer {
         out = replaceGroup(out, SUP_BRACE_PATTERN, false, false);
         out = replaceGroup(out, SUP_MULTI_PATTERN, false, false);
 
+        out = STRAY_BACKSLASH_GREEK_PATTERN.matcher(out).replaceAll("$1");
         out = SIGMA_F_PATTERN.matcher(out).replaceAll("ΣF");
         out = SIGMA_VAR_PATTERN.matcher(out).replaceAll("Σ");
         out = DELTA_VAR_PATTERN.matcher(out).replaceAll("Δ$1");
