@@ -424,7 +424,8 @@ public class StudentGoalItemController {
             int step = Math.max(1, Math.min(TOTAL_PERSONA_STEPS, node.path("step").asInt(
                     career.isBlank() ? 1 : (style.isBlank() && traits.isEmpty() ? 2 : 3))));
             boolean ready = node.path("readyToSave").asBoolean(false)
-                    || (!career.isBlank() && (!style.isBlank() || !traits.isEmpty() || userTurnCount >= 3));
+                    || ((!career.isBlank() || (!traits.isEmpty() && !style.isBlank()))
+                    && (!style.isBlank() || !traits.isEmpty() || userTurnCount >= 3));
             if (suggestedReplies.isEmpty() && !ready) {
                 suggestedReplies = defaultStudentSuggestionsForStep(step);
             }
@@ -458,11 +459,17 @@ public class StudentGoalItemController {
             summary = existingSummary;
         }
 
+        boolean skippedCareer = turns.stream()
+                .filter(t -> "user".equals(t.role()))
+                .anyMatch(t -> {
+                    String c = t.content().toLowerCase();
+                    return c.contains("อยากเก่งวิชานี้") || c.contains("เน้นวิชานี้") || c.contains("ข้าม");
+                });
         int step;
         boolean readyToSave;
         String reply;
         List<String> suggestedReplies;
-        if (career.isBlank()) {
+        if (career.isBlank() && !skippedCareer && userTurnCount < 2) {
             step = 1;
             readyToSave = false;
             reply = "สวัสดีครับ! พี่ LZ อยากทำความรู้จักตัวตนและบุคลิกการเรียนของคุณเพื่อปรับการสอนวิชา"
@@ -471,8 +478,11 @@ public class StudentGoalItemController {
         } else if (style.isBlank() && traits.isEmpty() && userTurnCount < 2) {
             step = 2;
             readyToSave = false;
-            reply = "เยี่ยมเลยครับ เป้าหมายสาย \"" + career + "\" น่าสนใจมาก! เวลาทำโจทย์ยากหรือเรียนเรื่องใหม่ ๆ ในวิชา"
-                    + subjectName + " คุณมีบุคลิกแบบไหนและอยากให้พี่ LZ คุยสไตล์ไหนครับ?";
+            reply = career.isBlank()
+                    ? "เข้าใจเลยครับ งั้นโฟกัสให้เก่งวิชา" + subjectName
+                            + " กันเต็มที่เลย! เวลาเจอโจทย์ยากหรือเรียนเรื่องใหม่ คุณมีบุคลิกแบบไหนและอยากให้พี่ LZ คุยสไตล์ไหนครับ?"
+                    : "เยี่ยมเลยครับ เป้าหมายสาย \"" + career + "\" น่าสนใจมาก! เวลาทำโจทย์ยากหรือเรียนเรื่องใหม่ ๆ ในวิชา"
+                            + subjectName + " คุณมีบุคลิกแบบไหนและอยากให้พี่ LZ คุยสไตล์ไหนครับ?";
             suggestedReplies = defaultStudentSuggestionsForStep(2);
         } else if (style.isBlank()) {
             step = 3;
@@ -484,7 +494,11 @@ public class StudentGoalItemController {
             step = 3;
             readyToSave = true;
             String traitText = traits.isEmpty() ? "" : " (" + String.join(", ", traits) + ")";
-            reply = "ครบถ้วนเลยครับ! พี่ LZ รู้จักตัวตนของคุณแล้ว — สาย \"" + career + "\"" + traitText
+            String focusText = career.isBlank() ? "เน้นพัฒนาวิชา" + subjectName : "สาย \"" + career + "\"";
+            if (summary.isBlank()) {
+                summary = buildPersonaSummary(focusText, style, "", traits);
+            }
+            reply = "ครบถ้วนเลยครับ! พี่ LZ รู้จักตัวตนของคุณแล้ว — " + focusText + traitText
                     + " และชอบสไตล์ \"" + style + "\" กดบันทึก Persona ได้เลย เดี๋ยวพี่ LZ ปรับวิธีสอนและโจทย์วิชา"
                     + subjectName + " ให้เข้าทางคุณที่สุดครับ";
             suggestedReplies = List.of();

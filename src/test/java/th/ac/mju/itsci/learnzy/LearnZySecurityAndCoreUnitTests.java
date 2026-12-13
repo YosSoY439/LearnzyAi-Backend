@@ -33,6 +33,7 @@ import th.ac.mju.itsci.learnzy.entity.AiPersona;
 import th.ac.mju.itsci.learnzy.entity.Classroom;
 import th.ac.mju.itsci.learnzy.entity.CourseDocument;
 import th.ac.mju.itsci.learnzy.entity.CourseMaterial;
+import th.ac.mju.itsci.learnzy.entity.StudentActivity;
 import th.ac.mju.itsci.learnzy.entity.StudentGoalItem;
 import th.ac.mju.itsci.learnzy.entity.TutorChatMessage;
 import th.ac.mju.itsci.learnzy.entity.UserAccount;
@@ -1038,6 +1039,24 @@ class LearnZySecurityAndCoreUnitTests {
         assertTrue(step3Ready.traits().contains("ชอบคุยสนุกเป็นกันเอง"));
         assertTrue(step3Ready.readyToSave());
         assertTrue(step3Ready.personaSummary().contains("ชอบคุยสนุกเป็นกันเอง"));
+
+        // Skipping career ("ยังไม่แน่ใจ แต่อยากเก่งวิชานี้") advances cleanly through step 2 -> step 3 without looping
+        var skippedStep2 = controller.personaChat("Bearer stu72",
+                new StudentGoalItemController.PersonaChatRequest(
+                        22L, List.of(new StudentGoalItemController.PersonaChatTurn("user", "ยังไม่แน่ใจ แต่อยากเก่งวิชานี้"))));
+        assertEquals(2, skippedStep2.step());
+        assertFalse(skippedStep2.readyToSave());
+        assertFalse(skippedStep2.suggestedReplies().isEmpty());
+
+        var skippedStep3Done = controller.personaChat("Bearer stu72",
+                new StudentGoalItemController.PersonaChatRequest(
+                        22L, List.of(
+                        new StudentGoalItemController.PersonaChatTurn("user", "ยังไม่แน่ใจ แต่อยากเก่งวิชานี้"),
+                        new StudentGoalItemController.PersonaChatTurn("user", "ชอบให้กำลังใจและค่อยๆ ไป ไม่กดดัน"),
+                        new StudentGoalItemController.PersonaChatTurn("user", "อธิบายสั้นกระชับ"))));
+        assertEquals(3, skippedStep3Done.step());
+        assertTrue(skippedStep3Done.readyToSave());
+        assertFalse(skippedStep3Done.personaSummary().isBlank());
     }
 
     @Test
@@ -1674,6 +1693,7 @@ class LearnZySecurityAndCoreUnitTests {
         assertTrue(turn3Res.suggestedReplies().isEmpty());
         assertTrue(turn3Res.teacherPersona().contains("ใจเย็น เป็นกันเอง"));
         assertTrue(turn3Res.teacherPersona().contains("ยกตัวอย่างใกล้ตัว"));
+        assertFalse(turn3Res.sampleLine().isBlank());
         verify(geminiService, never()).askShortPrompt(anyString(), anyString(), anyInt());
     }
 
@@ -1701,6 +1721,7 @@ class LearnZySecurityAndCoreUnitTests {
                         + "\"teacherPersona\":" + objectMapper.writeValueAsString(dirtyPersona) + ","
                         + "\"traits\":[\"ใจดี เป็นกันเอง\",\"ถามนำทีละขั้น\"],"
                         + "\"suggestedReplies\":[\"เน้นตั้งคำถามย่อย\",\"ชอบสรุปสั้นท้ายบท\"],"
+                        + "\"sampleLine\":\"ไม่ต้องรีบนะครับ<br> ลองเริ่มจากค่าที่โจทย์บอกก่อนเลย\","
                         + "\"step\":2,\"readyToSave\":false}\n```");
 
         TeacherPersonaController teacherController = new TeacherPersonaController(
@@ -1712,13 +1733,16 @@ class LearnZySecurityAndCoreUnitTests {
         assertEquals(2, res.step());
         assertEquals(500, res.teacherPersona().length());
         assertFalse(res.teacherPersona().matches(".*[\\r\\n\\t\\[\\]\"<>].*"));
+        assertFalse(res.sampleLine().contains("<"));
+        assertFalse(res.sampleLine().isBlank());
         assertEquals(List.of("ใจดี เป็นกันเอง", "ถามนำทีละขั้น"), res.traits());
         assertEquals(List.of("เน้นตั้งคำถามย่อย", "ชอบสรุปสั้นท้ายบท"), res.suggestedReplies());
 
         // Student NORMAL mode injects personaSummary and disables FAQ cache
         StudentGoalItemRepository goalRepo = mock(StudentGoalItemRepository.class);
         FaqCacheEntryRepository faqRepo = mock(FaqCacheEntryRepository.class);
-        ChatbotController chatbot = buildBonusTestChatbot(goalRepo, faqRepo, mock(GeminiService.class), mock(StudentActivityRepository.class));
+        StudentActivityRepository activityRepo = mock(StudentActivityRepository.class);
+        ChatbotController chatbot = buildBonusTestChatbot(goalRepo, faqRepo, mock(GeminiService.class), activityRepo);
         UserAccount student = user(80L, "STUDENT", "โรงเรียน ก");
         student.setDisplayName("น้องเกม");
         StudentGoalItem goalItem = new StudentGoalItem();
@@ -1737,6 +1761,17 @@ class LearnZySecurityAndCoreUnitTests {
         assertNotNull(systemPrompt);
         assertTrue(systemPrompt.contains("บุคลิกและ Persona ของผู้เรียน"));
         assertTrue(systemPrompt.contains("ชอบคุยสนุกเป็นกันเอง"));
+
+        // getChatHistory aggregates mastered 100% topics across other classrooms
+        StudentActivity currentRoomAct = new StudentActivity();
+        currentRoomAct.setClassroomId(90L);
+        currentRoomAct.setProgressByTopicJson("{\"ch1\":100}");
+        StudentActivity otherRoomAct = new StudentActivity();
+        otherRoomAct.setClassroomId(91L);
+        otherRoomAct.setProgressByTopicJson("{\"m1\":100,\"m2\":100,\"m3\":60}");
+        when(activityRepo.findByStudentId(80L)).thenReturn(List.of(currentRoomAct, otherRoomAct));
+        Map<String, Object> history = chatbot.getChatHistory("Bearer stu80", 90L);
+        assertEquals(2, history.get("otherRoomsMasteredCount"));
     }
 
     private static UserAccount user(Long id, String role, String school) {

@@ -12,6 +12,7 @@ import java.util.Optional;
 
 public interface StudentActivityRepository extends JpaRepository<StudentActivity, Long> {
     Optional<StudentActivity> findFirstByStudentIdAndClassroomId(Long studentId, Long classroomId);
+    List<StudentActivity> findByStudentId(Long studentId);
     Optional<StudentActivity> findFirstByStudentId(Long studentId);
     Optional<StudentActivity> findFirstByStudentName(String studentName);
     Optional<StudentActivity> findFirstByStudentNameAndClassroomId(String studentName, Long classroomId);

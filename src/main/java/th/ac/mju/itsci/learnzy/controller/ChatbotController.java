@@ -219,7 +219,7 @@ public class ChatbotController {
         UserAccount user = authService.requireUser(authHeader, "STUDENT", "TEACHER", "ADMIN");
         if ("STUDENT".equalsIgnoreCase(user.getRole())) {
             if (classroomId == null || !classroomStudentRepository.existsByClassroomIdAndStudentId(classroomId, user.getId())) {
-                return Map.of("messages", List.of(), "progressByTopic", Map.of(), "activity", Map.of());
+                return Map.of("messages", List.of(), "progressByTopic", Map.of(), "activity", Map.of(), "otherRoomsMasteredCount", 0);
             }
         }
         Classroom classroom = requireAuthorizedClassroom(user, classroomId);
@@ -275,7 +275,25 @@ public class ChatbotController {
             activitySnapshot.put("selfSolvedCount", act.getSelfSolvedCount());
             activitySnapshot.put("riskScore", act.getRiskScore());
         }
-        return Map.of("messages", messages, "progressByTopic", serverProgress, "activity", activitySnapshot);
+        int otherRoomsMasteredCount = 0;
+        if ("STUDENT".equalsIgnoreCase(user.getRole()) && user.getId() != null) {
+            List<StudentActivity> allRoomsActs = activityRepository.findByStudentId(user.getId());
+            if (allRoomsActs != null) {
+                for (StudentActivity other : allRoomsActs) {
+                    if (other == null || other.getClassroomId() == null || roomId.equals(other.getClassroomId())) continue;
+                    Map<String, Integer> otherProgress = parseProgress(other.getProgressByTopicJson());
+                    otherRoomsMasteredCount += (int) otherProgress.values().stream()
+                            .filter(Objects::nonNull)
+                            .filter(v -> v >= 100)
+                            .count();
+                }
+            }
+        }
+        return Map.of(
+                "messages", messages,
+                "progressByTopic", serverProgress,
+                "activity", activitySnapshot,
+                "otherRoomsMasteredCount", otherRoomsMasteredCount);
     }
 
     @DeleteMapping("/history")
