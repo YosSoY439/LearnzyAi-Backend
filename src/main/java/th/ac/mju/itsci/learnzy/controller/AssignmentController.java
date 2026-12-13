@@ -1,5 +1,8 @@
 package th.ac.mju.itsci.learnzy.controller;
 
+import org.apache.pdfbox.Loader;
+import org.apache.pdfbox.pdmodel.PDDocument;
+import org.apache.pdfbox.text.PDFTextStripper;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.ContentDisposition;
 import org.springframework.http.HttpHeaders;
@@ -30,7 +33,11 @@ import th.ac.mju.itsci.learnzy.repository.ClassroomStudentRepository;
 import th.ac.mju.itsci.learnzy.repository.UserAccountRepository;
 import th.ac.mju.itsci.learnzy.service.AuthService;
 import th.ac.mju.itsci.learnzy.service.GeminiService;
+import th.ac.mju.itsci.learnzy.service.PdfWatermarkUtil;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
@@ -44,6 +51,8 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
 
 @RestController
 public class AssignmentController {
@@ -62,6 +71,7 @@ public class AssignmentController {
     private final UserAccountRepository userAccountRepository;
     private final AuthService authService;
     private final GeminiService geminiService;
+    private final ObjectMapper objectMapper = new ObjectMapper();
 
     @Autowired
     public AssignmentController(ClassroomAssignmentRepository assignmentRepository,
@@ -177,7 +187,56 @@ public class AssignmentController {
         assignment.setUpdatedAt(LocalDateTime.now());
         ClassroomAssignment saved = assignmentRepository.save(assignment);
         int[] counts = countSubmissionsForSingle(saved.getId());
-        return toTeacherView(saved, counts);
+        AssignmentTeacherView savedView = toTeacherView(saved, counts);
+        return savedView;
+    }
+
+    @PostMapping("/api/teacher/assignments/{id}/attachment")
+    @Transactional
+    public AssignmentTeacherView updateAssignmentAttachment(
+            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authHeader,
+            @PathVariable("id") Long id,
+            @RequestParam(value = "file", required = false) MultipartFile file,
+            @RequestParam(value = "remove", defaultValue = "false") boolean remove) {
+        UserAccount caller = authService.requireUser(authHeader, "TEACHER", "ADMIN");
+        ClassroomAssignment assignment = requireAssignment(id);
+        Classroom classroom = requireClassroom(assignment.getClassroomId());
+        authService.verifyClassroomAccess(caller, classroom);
+
+        if (remove) {
+            assignment.setAttachmentFileName(null);
+            assignment.setAttachmentMimeType(null);
+            assignment.setAttachmentData(null);
+        } else {
+            ValidatedFile validated = validateUploadedFile(file);
+            if (validated == null) {
+                throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "กรุณาเลือกไฟล์ใบงานที่ต้องการอัปโหลด");
+            }
+            assignment.setAttachmentFileName(validated.fileName());
+            assignment.setAttachmentMimeType(validated.mimeType());
+            assignment.setAttachmentData(validated.bytes());
+        }
+        assignment.setUpdatedAt(LocalDateTime.now());
+        ClassroomAssignment saved = assignmentRepository.save(assignment);
+        return toTeacherView(saved, countSubmissionsForSingle(saved.getId()));
+    }
+
+    @PostMapping("/api/teacher/assignments/analyze-file")
+    public WorksheetAnalysisView analyzeWorksheetFile(
+            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authHeader,
+            @RequestParam(name = "classroomId", required = false) Long classroomId,
+            @RequestParam(value = "file", required = false) MultipartFile file) {
+        UserAccount caller = authService.requireUser(authHeader, "TEACHER", "ADMIN");
+        Classroom classroom = null;
+        if (classroomId != null) {
+            classroom = requireClassroom(classroomId);
+            authService.verifyClassroomAccess(caller, classroom);
+        }
+        ValidatedFile validated = validateUploadedFile(file);
+        if (validated == null) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "กรุณาเลือกไฟล์ใบงานก่อนให้ AI วิเคราะห์");
+        }
+        return buildWorksheetAnalysis(classroom, validated);
     }
 
     @DeleteMapping("/api/teacher/assignments/{id}")
@@ -295,7 +354,8 @@ public class AssignmentController {
     @Transactional(readOnly = true)
     public ResponseEntity<byte[]> downloadAssignmentAttachment(
             @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authHeader,
-            @PathVariable("id") Long id) {
+            @PathVariable("id") Long id,
+            @RequestParam(name = "inline", defaultValue = "false") boolean inline) {
         UserAccount caller = authService.requireUser(authHeader, "STUDENT", "TEACHER", "ADMIN");
         ClassroomAssignment assignment = requireAssignment(id);
         verifyRoomReadAccess(caller, assignment.getClassroomId());
@@ -306,14 +366,23 @@ public class AssignmentController {
         }
         String fileName = (assignment.getAttachmentFileName() == null || assignment.getAttachmentFileName().isBlank())
                 ? "attachment" : assignment.getAttachmentFileName();
-        return buildSafeAttachmentResponse(data, assignment.getAttachmentMimeType(), fileName);
+        String mimeType = assignment.getAttachmentMimeType();
+        if (inline && MediaType.APPLICATION_PDF_VALUE.equalsIgnoreCase(mimeType)
+                && "STUDENT".equalsIgnoreCase(caller.getRole())) {
+            String label = "UID-" + caller.getId()
+                    + (caller.getUsername() != null && !caller.getUsername().isBlank() ? " " + caller.getUsername() : "")
+                    + " Room-" + assignment.getClassroomId();
+            data = PdfWatermarkUtil.stampWatermark(data, label);
+        }
+        return buildSafeAttachmentResponse(data, mimeType, fileName, inline);
     }
 
     @GetMapping("/api/assignments/submissions/{submissionId}/file")
     @Transactional(readOnly = true)
     public ResponseEntity<byte[]> downloadSubmissionFile(
             @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authHeader,
-            @PathVariable("submissionId") Long submissionId) {
+            @PathVariable("submissionId") Long submissionId,
+            @RequestParam(name = "inline", defaultValue = "false") boolean inline) {
         UserAccount caller = authService.requireUser(authHeader, "STUDENT", "TEACHER", "ADMIN");
         AssignmentSubmission submission = requireSubmission(submissionId);
         if ("STUDENT".equalsIgnoreCase(caller.getRole())) {
@@ -332,7 +401,7 @@ public class AssignmentController {
         }
         String fileName = (submission.getFileName() == null || submission.getFileName().isBlank())
                 ? "submission" : submission.getFileName();
-        return buildSafeAttachmentResponse(data, submission.getFileMimeType(), fileName);
+        return buildSafeAttachmentResponse(data, submission.getFileMimeType(), fileName, inline);
     }
 
     @GetMapping("/api/student/assignments")
@@ -364,6 +433,7 @@ public class AssignmentController {
                             a.getDueAt(),
                             a.getAllowedFileTypes(),
                             a.getAttachmentFileName(),
+                            a.getAttachmentMimeType(),
                             a.getAttachmentLinkUrl(),
                             hasAttachment(a),
                             a.getStatus(),
@@ -681,7 +751,7 @@ public class AssignmentController {
         };
     }
 
-    private static ResponseEntity<byte[]> buildSafeAttachmentResponse(byte[] data, String mimeType, String fileName) {
+    private static ResponseEntity<byte[]> buildSafeAttachmentResponse(byte[] data, String mimeType, String fileName, boolean inlineRequested) {
         MediaType mediaType;
         try {
             mediaType = (mimeType == null || mimeType.isBlank())
@@ -690,13 +760,193 @@ public class AssignmentController {
         } catch (Exception ignored) {
             mediaType = MediaType.APPLICATION_OCTET_STREAM;
         }
+        boolean allowInline = inlineRequested
+                && (MediaType.APPLICATION_PDF.includes(mediaType) || "image".equalsIgnoreCase(mediaType.getType()));
+        ContentDisposition disposition = (allowInline ? ContentDisposition.inline() : ContentDisposition.attachment())
+                .filename(fileName, StandardCharsets.UTF_8)
+                .build();
         return ResponseEntity.ok()
                 .contentType(mediaType)
                 .header("X-Content-Type-Options", "nosniff")
                 .header(HttpHeaders.CACHE_CONTROL, "private, no-store")
-                .header(HttpHeaders.CONTENT_DISPOSITION, ContentDisposition.attachment()
-                        .filename(fileName, StandardCharsets.UTF_8).build().toString())
+                .header(HttpHeaders.CONTENT_DISPOSITION, disposition.toString())
                 .body(data);
+    }
+
+    private WorksheetAnalysisView buildWorksheetAnalysis(Classroom classroom, ValidatedFile file) {
+        String subject = classroom == null || classroom.getSubjectName() == null || classroom.getSubjectName().isBlank()
+                ? "รายวิชาทั่วไป" : classroom.getSubjectName().trim();
+        String grade = classroom == null || classroom.getGradeLevel() == null || classroom.getGradeLevel().isBlank()
+                ? "" : classroom.getGradeLevel().trim();
+
+        String extractedText = extractWorksheetText(file);
+        String baseTitle = stripFileExtension(file.fileName());
+        boolean useMultimodal = file.mimeType().startsWith("image/")
+                || (MediaType.APPLICATION_PDF_VALUE.equalsIgnoreCase(file.mimeType())
+                && extractedText.trim().length() < 80
+                && file.bytes().length <= 8_000_000);
+
+        String aiRaw = "";
+        boolean analyzedByAi = false;
+        if (geminiService != null && geminiService.isApiKeyConfigured()) {
+            String systemPrompt = """
+                    คุณคือผู้ช่วยครูของ LearnZy ช่วยวิเคราะห์ไฟล์ใบงานที่ครูอัปโหลด เพื่อจัดทำคำชี้แจงและรายการโจทย์ที่ชัดเจนสำหรับนักเรียนและผู้ช่วยสอน AI
+                    ตอบกลับเป็น JSON รูปแบบเดียวเท่านั้น (ห้ามครอบด้วย ```json และห้ามใส่ข้อความอื่นนอก JSON):
+                    {"suggestedTitle":"ชื่อใบงานที่กระชับชัดเจน","suggestedDescription":"คำชี้แจงและสรุปโจทย์ทุกข้อในใบงานให้อ่านง่ายครบถ้วน (ห้ามเฉลยคำตอบเด็ดขาด)","suggestedRubric":"เกณฑ์การให้คะแนนสั้นกระชับ 2-3 บรรทัด","suggestedMaxScore":20,"keyQuestions":["โจทย์ย่อยข้อ 1","โจทย์ย่อยข้อ 2"]}
+                    กติกา:
+                    - สรุปโจทย์จริงทุกข้อและเงื่อนไขตัวเลข/ข้อกำหนดจากใบงานให้ครบถ้วน เพื่อให้นักเรียนอ่านโจทย์ในหน้าใบงานและให้พี่ LZ ช่วยติวต่อได้ทันที
+                    - ห้ามใส่คำตอบหรือเฉลยลงในคำอธิบาย
+                    - keyQuestions มีได้สูงสุด 6 ข้อ (ข้อสั้น ๆ)
+                    - suggestedMaxScore เป็นตัวเลข 10-100
+                    """;
+            String userPrompt = "วิชา: " + subject
+                    + (grade.isBlank() ? "" : " (" + grade + ")")
+                    + "\nชื่อไฟล์ใบงาน: " + file.fileName()
+                    + (extractedText.isBlank() ? "" : "\n\nข้อความที่สกัดจากไฟล์:\n" + truncate(extractedText, 9000));
+            try {
+                if (useMultimodal) {
+                    aiRaw = geminiService.askMultimodalPrompt(systemPrompt, userPrompt, file.mimeType(), file.bytes(), 1800);
+                } else if (!extractedText.isBlank()) {
+                    aiRaw = geminiService.askShortPrompt(systemPrompt, userPrompt, 1800);
+                }
+            } catch (Exception ignored) {
+                aiRaw = "";
+            }
+        }
+
+        WorksheetAnalysisView parsed = tryParseWorksheetAnalysisJson(aiRaw, file, extractedText);
+        if (parsed != null) {
+            return parsed;
+        }
+
+        String fallbackDesc = extractedText.isBlank()
+                ? "ใบงานประกอบการเรียนจากไฟล์ \"" + file.fileName() + "\" (ให้นักเรียนศึกษาคำชี้แจงจากไฟล์แนบด้านบนแล้วส่งคำตอบในระบบ)"
+                : truncate(extractedText.trim(), 1800);
+        return new WorksheetAnalysisView(
+                baseTitle.isBlank() ? "ใบงานจากไฟล์แนบ" : truncate(baseTitle, 120),
+                fallbackDesc,
+                "ประเมินจากความถูกต้องของแนวคิด ขั้นตอนการทำงาน และความครบถ้วนของคำตอบตามใบงาน",
+                20,
+                List.of(),
+                truncate(extractedText.trim(), 1500),
+                analyzedByAi,
+                file.fileName(),
+                file.mimeType());
+    }
+
+    private WorksheetAnalysisView tryParseWorksheetAnalysisJson(String rawAi, ValidatedFile file, String extractedText) {
+        if (rawAi == null || rawAi.isBlank()) {
+            return null;
+        }
+        String clean = rawAi.trim()
+                .replaceFirst("(?s)^```(?:json)?\\s*", "")
+                .replaceFirst("(?s)\\s*```$", "")
+                .trim();
+        int open = clean.indexOf('{');
+        int close = clean.lastIndexOf('}');
+        if (open < 0 || close <= open) {
+            return null;
+        }
+        try {
+            JsonNode node = objectMapper.readTree(clean.substring(open, close + 1));
+            String title = node.path("suggestedTitle").asText("").trim();
+            String desc = node.path("suggestedDescription").asText("").trim();
+            String rubric = node.path("suggestedRubric").asText("").trim();
+            int maxScore = node.path("suggestedMaxScore").asInt(20);
+            if (maxScore < 1 || maxScore > 1000) {
+                maxScore = 20;
+            }
+            List<String> questions = new ArrayList<>();
+            JsonNode qNode = node.path("keyQuestions");
+            if (qNode.isArray()) {
+                for (JsonNode q : qNode) {
+                    String item = q.asText("").trim();
+                    if (!item.isBlank() && questions.size() < 6) {
+                        questions.add(truncate(item, 200));
+                    }
+                }
+            }
+            if (title.isBlank()) {
+                title = stripFileExtension(file.fileName());
+            }
+            if (desc.isBlank()) {
+                desc = extractedText.isBlank() ? "" : truncate(extractedText.trim(), 1800);
+            }
+            return new WorksheetAnalysisView(
+                    truncate(title, 200),
+                    truncate(desc, 4000),
+                    truncate(rubric, 1500),
+                    maxScore,
+                    questions,
+                    truncate(extractedText.trim(), 1500),
+                    true,
+                    file.fileName(),
+                    file.mimeType());
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private static String extractWorksheetText(ValidatedFile file) {
+        String mime = file.mimeType().toLowerCase(Locale.ROOT);
+        if (MediaType.APPLICATION_PDF_VALUE.equals(mime)) {
+            try (PDDocument document = Loader.loadPDF(file.bytes())) {
+                PDFTextStripper stripper = new PDFTextStripper();
+                stripper.setStartPage(1);
+                stripper.setEndPage(Math.min(15, Math.max(1, document.getNumberOfPages())));
+                String text = stripper.getText(document);
+                return text == null ? "" : truncate(text.replaceAll("\\r\\n", "\n").trim(), 12_000);
+            } catch (Exception ignored) {
+                return "";
+            }
+        }
+        String lowerName = file.fileName().toLowerCase(Locale.ROOT);
+        if (lowerName.endsWith(".docx") || lowerName.endsWith(".pptx")) {
+            return extractOpenXmlText(file.bytes(), lowerName.endsWith(".docx"));
+        }
+        return "";
+    }
+
+    private static String extractOpenXmlText(byte[] bytes, boolean isDocx) {
+        StringBuilder sb = new StringBuilder();
+        try (ZipInputStream zis = new ZipInputStream(new ByteArrayInputStream(bytes))) {
+            ZipEntry entry;
+            while ((entry = zis.getNextEntry()) != null && sb.length() < 12_000) {
+                String name = entry.getName();
+                boolean relevant = isDocx
+                        ? "word/document.xml".equals(name)
+                        : (name.startsWith("ppt/slides/slide") && name.endsWith(".xml"));
+                if (!relevant) {
+                    continue;
+                }
+                String xml = new String(zis.readAllBytes(), StandardCharsets.UTF_8);
+                String plain = xml
+                        .replaceAll("</(?:w:p|a:p)>", "\n")
+                        .replaceAll("<(?:w:tab|w:br|a:br)\\s*/>", " ")
+                        .replaceAll("<[^>]+>", "")
+                        .replace("&amp;", "&")
+                        .replace("&lt;", "<")
+                        .replace("&gt;", ">")
+                        .replace("&quot;", "\"")
+                        .replace("&apos;", "'")
+                        .replaceAll("[ \\t]+", " ")
+                        .replaceAll("\\n{3,}", "\n\n")
+                        .trim();
+                if (!plain.isBlank()) {
+                    if (!sb.isEmpty()) sb.append("\n\n");
+                    sb.append(plain);
+                }
+            }
+        } catch (Exception ignored) {
+            return "";
+        }
+        return truncate(sb.toString().trim(), 12_000);
+    }
+
+    private static String stripFileExtension(String fileName) {
+        if (fileName == null) return "";
+        int dot = fileName.lastIndexOf('.');
+        return dot > 0 ? fileName.substring(0, dot).trim() : fileName.trim();
     }
 
     private static boolean hasAttachment(ClassroomAssignment assignment) {
@@ -727,6 +977,7 @@ public class AssignmentController {
                 a.getDueAt(),
                 a.getAllowedFileTypes(),
                 a.getAttachmentFileName(),
+                a.getAttachmentMimeType(),
                 a.getAttachmentLinkUrl(),
                 hasAttachment(a),
                 a.getStatus(),
@@ -797,6 +1048,7 @@ public class AssignmentController {
             LocalDateTime dueAt,
             String allowedFileTypes,
             String attachmentFileName,
+            String attachmentMimeType,
             String attachmentLinkUrl,
             boolean hasAttachment,
             String status,
@@ -833,10 +1085,22 @@ public class AssignmentController {
             LocalDateTime dueAt,
             String allowedFileTypes,
             String attachmentFileName,
+            String attachmentMimeType,
             String attachmentLinkUrl,
             boolean hasAttachment,
             String status,
             LocalDateTime createdAt,
             LocalDateTime updatedAt,
             SubmissionView submission) {}
+
+    public record WorksheetAnalysisView(
+            String suggestedTitle,
+            String suggestedDescription,
+            String suggestedRubric,
+            int suggestedMaxScore,
+            List<String> keyQuestions,
+            String extractedTextPreview,
+            boolean analyzedByAi,
+            String fileName,
+            String mimeType) {}
 }

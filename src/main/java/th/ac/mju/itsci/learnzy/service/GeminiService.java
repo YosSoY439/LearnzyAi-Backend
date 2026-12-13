@@ -33,6 +33,7 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.HexFormat;
@@ -461,6 +462,32 @@ public class GeminiService {
             throw e;
         } catch (Exception e) {
             throw new ResponseStatusException(HttpStatus.BAD_GATEWAY, "ประมวลผลคำตอบไม่สำเร็จ", e);
+        }
+    }
+
+    public String askMultimodalPrompt(String systemPrompt, String userPrompt,
+                                      String mimeType, byte[] fileBytes, int maxOutputTokens) {
+        requireApiKey();
+        if (fileBytes == null || fileBytes.length == 0 || mimeType == null || mimeType.isBlank()) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "ไม่พบไฟล์สำหรับให้ AI วิเคราะห์");
+        }
+        recordTierCount(RoutingTier.STANDARD);
+        int cappedTokens = Math.max(256, Math.min(4_096, maxOutputTokens));
+        String encoded = Base64.getEncoder().encodeToString(fileBytes);
+        List<Object> parts = List.of(
+                Map.of("text", userPrompt == null ? "" : userPrompt),
+                Map.of("inlineData", Map.of("mimeType", mimeType, "data", encoded)));
+        List<Object> contents = List.of(Map.of("role", "user", "parts", parts));
+        Map<String, Object> requestBody = buildChatRequestBody(systemPrompt, contents, null, cappedTokens, 0.25);
+        try {
+            String rawResponse = generateContentWithRetry(requestBody, RoutingTier.STANDARD);
+            JsonNode root = objectMapper.readTree(rawResponse);
+            recordUsage(root);
+            return extractChatText(root);
+        } catch (ResponseStatusException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new ResponseStatusException(HttpStatus.BAD_GATEWAY, "วิเคราะห์ไฟล์ด้วย AI ไม่สำเร็จ", e);
         }
     }
 

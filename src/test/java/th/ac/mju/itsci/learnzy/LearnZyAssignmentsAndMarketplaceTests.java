@@ -42,6 +42,8 @@ import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
@@ -288,6 +290,134 @@ class LearnZyAssignmentsAndMarketplaceTests {
         assertEquals(List.of(202L, 203L),
                 missing.stream().map(AssignmentController.MissingStudentView::studentId).toList());
         assertEquals("ม.5", missing.get(0).gradeLevel());
+    }
+
+    @Test
+    void analyzeAssignmentFileExtractsDocxAndPdfWithAiOrFallback() throws Exception {
+        AssignmentTestFixtures f = new AssignmentTestFixtures();
+        Classroom room = room(1L, 100L);
+        room.setSubjectName("วิทยาการคำนวณ");
+        room.setGradeLevel("ม.5");
+        UserAccount teacher = user(100L, "TEACHER", "ครูสมชาย");
+
+        doReturn(teacher).when(f.authService).requireUser("Bearer t", "TEACHER", "ADMIN");
+        when(f.classroomRepo.findById(1L)).thenReturn(Optional.of(room));
+
+        // 1. Real DOCX zip with word/document.xml -> AI returns structured JSON
+        byte[] docxBytes;
+        try (ByteArrayOutputStream baos = new ByteArrayOutputStream();
+             ZipOutputStream zos = new ZipOutputStream(baos)) {
+            zos.putNextEntry(new ZipEntry("word/document.xml"));
+            String xml = "<w:document><w:body><w:p><w:r><w:t>Worksheet 1: Calculate 10% discount from price</w:t></w:r></w:p></w:body></w:document>";
+            zos.write(xml.getBytes(StandardCharsets.UTF_8));
+            zos.closeEntry();
+            zos.finish();
+            docxBytes = baos.toByteArray();
+        }
+        when(f.geminiService.isApiKeyConfigured()).thenReturn(true);
+        when(f.geminiService.askShortPrompt(anyString(), anyString(), anyInt()))
+                .thenReturn("{\"suggestedTitle\":\"ใบงานคำนวณส่วนลด 10%\",\"suggestedDescription\":\"ข้อ 1 เขียนโปรแกรมรับราคาปกติและคำนวณราคาหลังลด 10%\",\"suggestedRubric\":\"ความถูกต้อง 60% ขั้นตอน 40%\",\"suggestedMaxScore\":30,\"keyQuestions\":[\"รับราคาปกติอย่างไร\"]}");
+
+        MockMultipartFile docxFile = new MockMultipartFile(
+                "file", "discount-lab.docx",
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document", docxBytes);
+        AssignmentController.WorksheetAnalysisView docxResult =
+                f.controller.analyzeWorksheetFile("Bearer t", 1L, docxFile);
+        assertTrue(docxResult.analyzedByAi());
+        assertEquals("ใบงานคำนวณส่วนลด 10%", docxResult.suggestedTitle());
+        assertEquals(30, docxResult.suggestedMaxScore());
+        assertEquals(1, docxResult.keyQuestions().size());
+        assertTrue(docxResult.extractedTextPreview().contains("Calculate 10% discount"));
+
+        // 2. Real PDF without AI key -> deterministic fallback extracts PDF text
+        byte[] pdfBytes;
+        try (PDDocument doc = new PDDocument(); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            PDPage page = new PDPage();
+            doc.addPage(page);
+            try (PDPageContentStream cs = new PDPageContentStream(doc, page)) {
+                cs.beginText();
+                cs.setFont(new PDType1Font(Standard14Fonts.FontName.HELVETICA), 12);
+                cs.newLineAtOffset(50, 700);
+                cs.showText("Flowchart Exercise 1: Draw a flowchart for calculating discount price.");
+                cs.endText();
+            }
+            doc.save(out);
+            pdfBytes = out.toByteArray();
+        }
+        when(f.geminiService.isApiKeyConfigured()).thenReturn(false);
+        MockMultipartFile pdfFile = new MockMultipartFile("file", "flowchart-sheet.pdf", "application/pdf", pdfBytes);
+        AssignmentController.WorksheetAnalysisView pdfResult =
+                f.controller.analyzeWorksheetFile("Bearer t", 1L, pdfFile);
+        assertFalse(pdfResult.analyzedByAi());
+        assertEquals("flowchart-sheet", pdfResult.suggestedTitle());
+        assertTrue(pdfResult.suggestedDescription().contains("Flowchart Exercise 1"));
+    }
+
+    @Test
+    void downloadAssignmentAttachmentInlineServesInlineDispositionAndWatermarksPdfForStudent() throws Exception {
+        AssignmentTestFixtures f = new AssignmentTestFixtures();
+        Classroom room = room(1L, 100L);
+        UserAccount student = user(201L, "STUDENT", "น้องเก้า");
+
+        byte[] rawPdf;
+        try (PDDocument doc = new PDDocument(); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            doc.addPage(new PDPage());
+            doc.save(out);
+            rawPdf = out.toByteArray();
+        }
+
+        ClassroomAssignment assignment = new ClassroomAssignment();
+        assignment.setId(44L);
+        assignment.setClassroomId(1L);
+        assignment.setAttachmentFileName("sheet.pdf");
+        assignment.setAttachmentMimeType("application/pdf");
+        assignment.setAttachmentData(rawPdf);
+
+        doReturn(student).when(f.authService).requireUser("Bearer s", "STUDENT", "TEACHER", "ADMIN");
+        when(f.classroomRepo.findById(1L)).thenReturn(Optional.of(room));
+        when(f.assignmentRepo.findById(44L)).thenReturn(Optional.of(assignment));
+        when(f.classroomStudentRepo.existsByClassroomIdAndStudentId(1L, 201L)).thenReturn(true);
+
+        ResponseEntity<byte[]> inlineRes = f.controller.downloadAssignmentAttachment("Bearer s", 44L, true);
+        assertEquals(HttpStatus.OK, inlineRes.getStatusCode());
+        assertTrue(inlineRes.getHeaders().getContentDisposition().isInline());
+        assertNotNull(inlineRes.getBody());
+        try (PDDocument loaded = Loader.loadPDF(inlineRes.getBody())) {
+            String stampedText = new PDFTextStripper().getText(loaded);
+            assertTrue(stampedText.contains("UID-201"));
+        }
+
+        ResponseEntity<byte[]> dlRes = f.controller.downloadAssignmentAttachment("Bearer s", 44L, false);
+        assertTrue(dlRes.getHeaders().getContentDisposition().isAttachment());
+    }
+
+    @Test
+    void updateAssignmentAttachmentReplacesAndRemovesFile() {
+        AssignmentTestFixtures f = new AssignmentTestFixtures();
+        Classroom room = room(1L, 100L);
+        UserAccount teacher = user(100L, "TEACHER", "ครูสมชาย");
+        ClassroomAssignment assignment = new ClassroomAssignment();
+        assignment.setId(55L);
+        assignment.setClassroomId(1L);
+        assignment.setTitle("ใบงานเดิม");
+
+        doReturn(teacher).when(f.authService).requireUser("Bearer t", "TEACHER", "ADMIN");
+        when(f.classroomRepo.findById(1L)).thenReturn(Optional.of(room));
+        when(f.assignmentRepo.findById(55L)).thenReturn(Optional.of(assignment));
+        when(f.assignmentRepo.save(any(ClassroomAssignment.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        MockMultipartFile imageFile = new MockMultipartFile(
+                "file", "diagram.png", "image/png", new byte[]{1, 2, 3, 4});
+        AssignmentController.AssignmentTeacherView replaced =
+                f.controller.updateAssignmentAttachment("Bearer t", 55L, imageFile, false);
+        assertTrue(replaced.hasAttachment());
+        assertEquals("diagram.png", replaced.attachmentFileName());
+        assertEquals("image/png", replaced.attachmentMimeType());
+
+        AssignmentController.AssignmentTeacherView removed =
+                f.controller.updateAssignmentAttachment("Bearer t", 55L, null, true);
+        assertFalse(removed.hasAttachment());
+        assertNull(removed.attachmentFileName());
     }
 
     // --- Track 5A: Material Marketplace & PDF Watermark ---
