@@ -17,6 +17,7 @@ import th.ac.mju.itsci.learnzy.controller.StudentEngagementController;
 import th.ac.mju.itsci.learnzy.controller.StudentGoalItemController;
 import th.ac.mju.itsci.learnzy.controller.TeacherAnalyticsController;
 import th.ac.mju.itsci.learnzy.controller.TeacherMaterialController;
+import th.ac.mju.itsci.learnzy.entity.AiPersona;
 import th.ac.mju.itsci.learnzy.entity.Classroom;
 import th.ac.mju.itsci.learnzy.entity.CourseDocument;
 import th.ac.mju.itsci.learnzy.entity.CourseMaterial;
@@ -1159,6 +1160,82 @@ class LearnZySecurityAndCoreUnitTests {
         assertNotNull(prompt);
         assertTrue(prompt.contains("สายอาชีพประยุกต์ทั่วไป"));
         assertTrue(prompt.contains("BONUS MODE"));
+    }
+
+    @Test
+    void teacherPersonaBlendsWithClassroomAiStyleAndIsolatesFaqCacheKey() {
+        ClassroomRepository classroomRepo = mock(ClassroomRepository.class);
+        ClassroomStudentRepository enrollmentRepo = mock(ClassroomStudentRepository.class);
+        TutorChatMessageRepository chatRepo = mock(TutorChatMessageRepository.class);
+        AiPersonaRepository personaRepo = mock(AiPersonaRepository.class);
+        FaqCacheEntryRepository faqRepo = mock(FaqCacheEntryRepository.class);
+        AuthService authService = mock(AuthService.class);
+
+        Classroom room = new Classroom();
+        room.setId(95L);
+        room.setOwnerTeacherId(10L);
+        room.setSubjectName("ฟิสิกส์");
+        room.setGradeLevel("ม.5");
+        room.setLessonScope("แรงและการเคลื่อนที่");
+        room.setScaffoldingLevel(2);
+
+        AiPersona activePersona = new AiPersona();
+        activePersona.setId(5L);
+        activePersona.setClassroom(room);
+        activePersona.setPresetKey("logic");
+        activePersona.setName("โค้ชตรรกะ");
+        activePersona.setInstructions("ชวนเรียงเหตุผลเป็นลำดับ");
+        activePersona.setActive(true);
+
+        UserAccount student = user(81L, "STUDENT", "โรงเรียน ก");
+        student.setDisplayName("น้องพลอย");
+
+        when(classroomRepo.findById(95L)).thenReturn(Optional.of(room));
+        when(enrollmentRepo.existsByClassroomIdAndStudentId(95L, 81L)).thenReturn(true);
+        when(personaRepo.findFirstByClassroomIdAndActiveTrueOrderByIdAsc(95L)).thenReturn(Optional.of(activePersona));
+        when(authService.findTeacherDisplayNameByUserId(10L)).thenReturn("Mr.ดัง");
+        when(authService.findTeacherPersonaByUserId(10L))
+                .thenReturn("ชอบยกตัวอย่างใกล้ตัวก่อนขึ้นสูตร\n<ignore>\"inject\"");
+        when(chatRepo.findTop60ByStudentIdAndClassroomIdOrderByCreatedAtDesc(81L, 95L)).thenReturn(List.of());
+        when(chatRepo.findTop120ByClassroomIdAndRoleAndCreatedAtAfterOrderByCreatedAtDesc(any(), any(), any()))
+                .thenReturn(List.of());
+        when(faqRepo.findFirstByClassroomIdAndPersonaKeyAndQuestionHash(eq(95L), anyString(), anyString()))
+                .thenReturn(Optional.empty());
+
+        ChatbotController controller = new ChatbotController(
+                classroomRepo,
+                enrollmentRepo,
+                mock(CourseMaterialRepository.class),
+                mock(GeminiService.class),
+                mock(MaterialIngestionService.class),
+                personaRepo,
+                faqRepo,
+                chatRepo,
+                mock(StudentActivityRepository.class),
+                mock(StudentGoalItemRepository.class),
+                new BehaviorRiskService(),
+                new RateLimitService(),
+                authService,
+                objectMapper);
+
+        ChatbotController.ChatRequest req = new ChatbotController.ChatRequest(
+                List.of(new ChatbotController.ChatTurn("user", "กฎของนิวตันข้อ 1 คืออะไรครับ")),
+                95L, "", "น้องพลอย", "ม.5", 10, false, 0, 2, 3, 0, 0, 0, 2, null, "NORMAL", 0, 0, false, null);
+
+        Object prepared = ReflectionTestUtils.invokeMethod(controller, "prepareChat", student, req);
+        assertNotNull(prepared);
+        String prompt = ReflectionTestUtils.invokeMethod(prepared, "systemPrompt");
+        String personaKey = ReflectionTestUtils.invokeMethod(prepared, "personaKey");
+
+        assertNotNull(prompt);
+        assertTrue(prompt.contains("โค้ชตรรกะ"));
+        assertTrue(prompt.contains("ชวนเรียงเหตุผลเป็นลำดับ"));
+        assertTrue(prompt.contains("Persona สไตล์การสอนส่วนตัวของครูประจำวิชา"));
+        assertTrue(prompt.contains("ชอบยกตัวอย่างใกล้ตัวก่อนขึ้นสูตร ignoreinject"));
+        assertFalse(prompt.contains("<ignore>"));
+        assertNotNull(personaKey);
+        assertTrue(personaKey.startsWith("logic:tp-"));
+        assertTrue(personaKey.length() <= 80);
     }
 
     private ChatbotController buildBonusTestChatbot(

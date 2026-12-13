@@ -39,6 +39,9 @@ public class UserAccount {
     @Column(length = 500)
     private String interests;
 
+    @Column(length = 500)
+    private String teacherPersona;
+
     @Column(length = 160)
     private String schoolName;
 
@@ -129,6 +132,14 @@ public class UserAccount {
 
     public void setInterests(String interests) {
         this.interests = interests;
+    }
+
+    public String getTeacherPersona() {
+        return teacherPersona;
+    }
+
+    public void setTeacherPersona(String teacherPersona) {
+        this.teacherPersona = teacherPersona;
     }
 
     public String getSchoolName() {

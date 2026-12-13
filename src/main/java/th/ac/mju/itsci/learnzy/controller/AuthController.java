@@ -230,12 +230,14 @@ public class AuthController {
             @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authHeader,
             @RequestBody(required = false) ProfileUpdateRequest request) {
         UserAccount user = authService.requireUser(authHeader);
+        boolean isTeacherOrAdmin = "TEACHER".equalsIgnoreCase(user.getRole()) || "ADMIN".equalsIgnoreCase(user.getRole());
         UserAccount updated = authService.updateProfile(
                 user,
                 request == null ? null : request.titlePrefix(),
                 request == null ? null : request.displayName(),
                 request == null ? null : request.gradeLevel(),
-                request == null ? null : request.interests());
+                request == null ? null : request.interests(),
+                (request == null || !isTeacherOrAdmin) ? null : request.teacherPersona());
         if ("TEACHER".equalsIgnoreCase(updated.getRole()) || "ADMIN".equalsIgnoreCase(updated.getRole())) {
             String formattedTeacher = authService.formatNameWithPrefix(updated);
             if (!formattedTeacher.isBlank()) {
@@ -269,6 +271,10 @@ public class AuthController {
     public record StudentCodeLoginRequest(String studentCode) {}
     public record StudentPinEnterRequest(String pin, String joinCode) {}
     public record StudentPinRegisterRequest(String pin, String displayName, String gradeLevel, String joinCode) {}
-    public record ProfileUpdateRequest(String titlePrefix, String displayName, String gradeLevel, String interests) {}
+    public record ProfileUpdateRequest(String titlePrefix, String displayName, String gradeLevel, String interests, String teacherPersona) {
+        public ProfileUpdateRequest(String titlePrefix, String displayName, String gradeLevel, String interests) {
+            this(titlePrefix, displayName, gradeLevel, interests, null);
+        }
+    }
     public record AvatarUpdateRequest(String avatarData) {}
 }

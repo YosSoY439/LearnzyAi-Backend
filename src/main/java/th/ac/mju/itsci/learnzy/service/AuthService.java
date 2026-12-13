@@ -229,6 +229,10 @@ public class AuthService {
     }
 
     public UserAccount updateProfile(UserAccount user, String titlePrefix, String displayName, String gradeLevel, String interests) {
+        return updateProfile(user, titlePrefix, displayName, gradeLevel, interests, null);
+    }
+
+    public UserAccount updateProfile(UserAccount user, String titlePrefix, String displayName, String gradeLevel, String interests, String teacherPersona) {
         if (titlePrefix != null) {
             String cleanPrefix = titlePrefix.trim();
             user.setTitlePrefix(cleanPrefix.substring(0, Math.min(30, cleanPrefix.length())));
@@ -241,6 +245,9 @@ public class AuthService {
         }
         if (interests != null) {
             user.setInterests(interests.trim().substring(0, Math.min(500, interests.trim().length())));
+        }
+        if (teacherPersona != null) {
+            user.setTeacherPersona(teacherPersona.trim().substring(0, Math.min(500, teacherPersona.trim().length())));
         }
         return userRepository.save(user);
     }
@@ -278,6 +285,15 @@ public class AuthService {
         return userRepository.findById(userId)
                 .map(this::formatNameWithPrefix)
                 .filter(v -> v != null && !v.isBlank())
+                .orElse("");
+    }
+
+    public String findTeacherPersonaByUserId(Long userId) {
+        if (userId == null) return "";
+        return userRepository.findById(userId)
+                .map(UserAccount::getTeacherPersona)
+                .map(String::trim)
+                .filter(v -> !v.isBlank())
                 .orElse("");
     }
 
@@ -416,7 +432,8 @@ public class AuthService {
                 user.getTitlePrefix() == null ? "" : user.getTitlePrefix(),
                 user.getRole(), user.getGradeLevel(), user.getInterests(), user.getSchoolName(),
                 user.getStudentCode() == null ? "" : user.getStudentCode(), user.isPasswordless(),
-                user.getAvatarData() == null ? "" : user.getAvatarData());
+                user.getAvatarData() == null ? "" : user.getAvatarData(),
+                user.getTeacherPersona() == null ? "" : user.getTeacherPersona());
     }
 
     private String issueToken(UserAccount user) {
@@ -480,7 +497,7 @@ public class AuthService {
 
     public record UserView(Long id, String username, String displayName, String titlePrefix, String role,
             String gradeLevel, String interests, String schoolName,
-            String studentCode, boolean passwordless, String avatarData) {
+            String studentCode, boolean passwordless, String avatarData, String teacherPersona) {
     }
 
     public record AuthResult(String token, UserView user) {
