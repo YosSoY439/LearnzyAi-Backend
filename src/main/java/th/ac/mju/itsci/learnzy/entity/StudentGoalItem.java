@@ -27,6 +27,17 @@ public class StudentGoalItem {
     @Column(nullable = false, length = 30)
     private String itemTheme = "rocket"; // rocket, crystal, robot, tree
 
+    @Column(length = 120)
+    private String dreamCareer = "";
+
+    @Column(length = 160)
+    private String learningStyle = "";
+
+    @Column(length = 300)
+    private String personaSummary = "";
+
+    private int bonusSolvedCount = 0;
+
     private int xp = 0;
     private int stage = 1;
     private int honestTurns = 0;
@@ -51,6 +62,18 @@ public class StudentGoalItem {
 
     public String getItemTheme() { return itemTheme; }
     public void setItemTheme(String itemTheme) { this.itemTheme = itemTheme; }
+
+    public String getDreamCareer() { return dreamCareer == null ? "" : dreamCareer; }
+    public void setDreamCareer(String dreamCareer) { this.dreamCareer = dreamCareer == null ? "" : dreamCareer; }
+
+    public String getLearningStyle() { return learningStyle == null ? "" : learningStyle; }
+    public void setLearningStyle(String learningStyle) { this.learningStyle = learningStyle == null ? "" : learningStyle; }
+
+    public String getPersonaSummary() { return personaSummary == null ? "" : personaSummary; }
+    public void setPersonaSummary(String personaSummary) { this.personaSummary = personaSummary == null ? "" : personaSummary; }
+
+    public int getBonusSolvedCount() { return bonusSolvedCount; }
+    public void setBonusSolvedCount(int bonusSolvedCount) { this.bonusSolvedCount = Math.max(0, bonusSolvedCount); }
 
     public int getXp() { return xp; }
     public void setXp(int xp) { this.xp = xp; }

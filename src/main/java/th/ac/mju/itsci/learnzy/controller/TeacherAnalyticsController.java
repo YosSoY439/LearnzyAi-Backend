@@ -135,6 +135,10 @@ public class TeacherAnalyticsController {
 
         double avgGoalStage = goalItems.isEmpty() ? 1.0
                 : Math.round(goalItems.stream().mapToInt(StudentGoalItem::getStage).average().orElse(1.0) * 10.0) / 10.0;
+        int totalBonusSolved = goalItems.stream().mapToInt(StudentGoalItem::getBonusSolvedCount).sum();
+        long studentsWithCareerPersona = goalItems.stream()
+                .filter(g -> g.getDreamCareer() != null && !g.getDreamCareer().isBlank())
+                .count();
 
         List<Map<String, Object>> topMisconceptions = topicAverages.stream()
                 .filter(item -> ((Long) item.get("averageProgress")) < 75L)
@@ -207,6 +211,8 @@ public class TeacherAnalyticsController {
         result.put("selfSolveTargetPercent", 75);
         result.put("weeklyRetentionPercent", weeklyRetentionPercent);
         result.put("averageGoalStage", avgGoalStage);
+        result.put("totalBonusSolved", totalBonusSolved);
+        result.put("studentsWithCareerPersona", studentsWithCareerPersona);
         result.put("topicOverview", topicAverages);
         result.put("topMisconceptions", topMisconceptions);
         result.put("aiCostEstimate", aiCostEstimate);
