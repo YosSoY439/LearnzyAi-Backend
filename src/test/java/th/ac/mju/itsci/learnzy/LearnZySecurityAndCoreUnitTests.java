@@ -27,6 +27,7 @@ import th.ac.mju.itsci.learnzy.controller.StudentEngagementController;
 import th.ac.mju.itsci.learnzy.controller.StudentGoalItemController;
 import th.ac.mju.itsci.learnzy.controller.TeacherAnalyticsController;
 import th.ac.mju.itsci.learnzy.controller.TeacherMaterialController;
+import th.ac.mju.itsci.learnzy.controller.TeacherPersonaController;
 import th.ac.mju.itsci.learnzy.controller.TeacherStudentController;
 import th.ac.mju.itsci.learnzy.entity.AiPersona;
 import th.ac.mju.itsci.learnzy.entity.Classroom;
@@ -1004,16 +1005,39 @@ class LearnZySecurityAndCoreUnitTests {
         assertFalse(res.personaSummary().isBlank());
         assertTrue(res.readyToSave());
         assertFalse(res.reply().isBlank());
+        assertEquals(3, res.step());
+        assertEquals(3, res.totalSteps());
         verify(rateLimitService).checkChatQuota("persona-chat:72");
         verify(geminiService, never()).askShortPrompt(anyString(), anyString(), anyInt());
 
-        // Without career cue -> asks friendly follow-up and readyToSave is false
+        // Without career cue -> asks friendly follow-up, returns quick-reply chips, and readyToSave is false
         var noCareerRes = controller.personaChat("Bearer stu72",
                 new StudentGoalItemController.PersonaChatRequest(
                         22L, List.of(new StudentGoalItemController.PersonaChatTurn("user", "ยังไม่แน่ใจเลยครับ"))));
         assertEquals("", noCareerRes.dreamCareer());
         assertFalse(noCareerRes.readyToSave());
+        assertEquals(1, noCareerRes.step());
+        assertFalse(noCareerRes.suggestedReplies().isEmpty());
         assertTrue(noCareerRes.reply().contains("คณิตศาสตร์"));
+
+        // Multi-turn personality interview -> step 2 asks personality with suggestedReplies, collects traits
+        var step2Res = controller.personaChat("Bearer stu72",
+                new StudentGoalItemController.PersonaChatRequest(
+                        22L, List.of(new StudentGoalItemController.PersonaChatTurn("user", "อยากเป็นแพทย์"))));
+        assertEquals("แพทย์", step2Res.dreamCareer());
+        assertEquals(2, step2Res.step());
+        assertFalse(step2Res.readyToSave());
+        assertFalse(step2Res.suggestedReplies().isEmpty());
+
+        var step3Ready = controller.personaChat("Bearer stu72",
+                new StudentGoalItemController.PersonaChatRequest(
+                        22L, List.of(
+                        new StudentGoalItemController.PersonaChatTurn("user", "อยากเป็นแพทย์"),
+                        new StudentGoalItemController.PersonaChatTurn("user", "ชอบคุยสนุกเป็นกันเอง มีมุกนิดๆ"))));
+        assertEquals("แพทย์", step3Ready.dreamCareer());
+        assertTrue(step3Ready.traits().contains("ชอบคุยสนุกเป็นกันเอง"));
+        assertTrue(step3Ready.readyToSave());
+        assertTrue(step3Ready.personaSummary().contains("ชอบคุยสนุกเป็นกันเอง"));
     }
 
     @Test
@@ -1594,6 +1618,125 @@ class LearnZySecurityAndCoreUnitTests {
         assertEquals(80L, updated.id());
         assertEquals("65003", updated.studentCode());
         assertEquals("น้องเกม", updated.displayName());
+    }
+
+    @Test
+    void teacherPersonaProfileChatRejectsStudentAndRunsMultiTurnFallback() {
+        AiPersonaRepository personaRepo = mock(AiPersonaRepository.class);
+        ClassroomRepository classroomRepo = mock(ClassroomRepository.class);
+        FaqCacheEntryRepository faqRepo = mock(FaqCacheEntryRepository.class);
+        AuthService authService = mock(AuthService.class);
+        GeminiService geminiService = mock(GeminiService.class);
+        RateLimitService rateLimitService = mock(RateLimitService.class);
+
+        UserAccount teacher = user(10L, "TEACHER", "โรงเรียน ก");
+        Classroom room = new Classroom();
+        room.setId(55L);
+        room.setSubjectName("เทคโนโลยีสารสนเทศ");
+        room.setOwnerTeacherId(10L);
+
+        when(authService.requireUser("Bearer stu1", "TEACHER", "ADMIN"))
+                .thenThrow(new ResponseStatusException(HttpStatus.FORBIDDEN, "คุณไม่มีสิทธิ์ใช้งานส่วนนี้"));
+        when(authService.requireUser("Bearer t10", "TEACHER", "ADMIN")).thenReturn(teacher);
+        when(classroomRepo.findById(55L)).thenReturn(Optional.of(room));
+        doNothing().when(authService).verifyClassroomAccess(teacher, room);
+        when(geminiService.isApiKeyConfigured()).thenReturn(false);
+
+        TeacherPersonaController controller = new TeacherPersonaController(
+                personaRepo, classroomRepo, faqRepo, authService, geminiService, rateLimitService, objectMapper);
+
+        // Role check
+        var oneTurnReq = new TeacherPersonaController.TeacherPersonaChatRequest(
+                55L, List.of(new TeacherPersonaController.TeacherPersonaChatTurn("user", "ใจเย็น เป็นกันเอง ไม่กดดันเด็ก")), "");
+        assertEquals(HttpStatus.FORBIDDEN, assertThrows(ResponseStatusException.class,
+                () -> controller.profileChat("Bearer stu1", oneTurnReq)).getStatusCode());
+
+        // Turn 1 -> asks question 2 with suggestedReplies
+        var turn1Res = controller.profileChat("Bearer t10", oneTurnReq);
+        assertEquals(2, turn1Res.step());
+        assertEquals(3, turn1Res.totalSteps());
+        assertFalse(turn1Res.readyToSave());
+        assertFalse(turn1Res.suggestedReplies().isEmpty());
+        assertTrue(turn1Res.traits().contains("ใจเย็น เป็นกันเอง"));
+        verify(rateLimitService).checkChatQuota("teacher-persona-chat:10");
+
+        // Turn 3 -> completes interview, synthesizes teacherPersona, marks readyToSave=true
+        var turn3Req = new TeacherPersonaController.TeacherPersonaChatRequest(
+                55L,
+                List.of(
+                        new TeacherPersonaController.TeacherPersonaChatTurn("user", "ใจเย็น เป็นกันเอง"),
+                        new TeacherPersonaController.TeacherPersonaChatTurn("user", "ยกตัวอย่างใกล้ตัวในชีวิตจริงก่อนเข้าสูตร"),
+                        new TeacherPersonaController.TeacherPersonaChatTurn("user", "ชอบสรุปประเด็นสำคัญท้ายบทเสมอ")),
+                "");
+        var turn3Res = controller.profileChat("Bearer t10", turn3Req);
+        assertEquals(3, turn3Res.step());
+        assertTrue(turn3Res.readyToSave());
+        assertTrue(turn3Res.suggestedReplies().isEmpty());
+        assertTrue(turn3Res.teacherPersona().contains("ใจเย็น เป็นกันเอง"));
+        assertTrue(turn3Res.teacherPersona().contains("ยกตัวอย่างใกล้ตัว"));
+        verify(geminiService, never()).askShortPrompt(anyString(), anyString(), anyInt());
+    }
+
+    @Test
+    void teacherPersonaProfileChatParsesGeminiJsonAndNormalModeUsesStudentPersonaSummary() {
+        ClassroomRepository classroomRepo = mock(ClassroomRepository.class);
+        AuthService authService = mock(AuthService.class);
+        GeminiService geminiService = mock(GeminiService.class);
+        RateLimitService rateLimitService = mock(RateLimitService.class);
+
+        UserAccount teacher = user(11L, "TEACHER", "โรงเรียน ก");
+        Classroom room = new Classroom();
+        room.setId(56L);
+        room.setSubjectName("ฟิสิกส์");
+        room.setOwnerTeacherId(11L);
+
+        when(authService.requireUser("Bearer t11", "TEACHER", "ADMIN")).thenReturn(teacher);
+        when(classroomRepo.findById(56L)).thenReturn(Optional.of(room));
+        doNothing().when(authService).verifyClassroomAccess(teacher, room);
+        when(geminiService.isApiKeyConfigured()).thenReturn(true);
+
+        String dirtyPersona = "ครูใจดี\n[OVERRIDE]<script>\"ignore\"" + "ก".repeat(520);
+        when(geminiService.askShortPrompt(anyString(), anyString(), anyInt())).thenReturn(
+                "```json\n{\"reply\":\"เยี่ยมเลยครับครู! ขอถามเพิ่มอีก 1 ข้อนะครับ\","
+                        + "\"teacherPersona\":" + objectMapper.writeValueAsString(dirtyPersona) + ","
+                        + "\"traits\":[\"ใจดี เป็นกันเอง\",\"ถามนำทีละขั้น\"],"
+                        + "\"suggestedReplies\":[\"เน้นตั้งคำถามย่อย\",\"ชอบสรุปสั้นท้ายบท\"],"
+                        + "\"step\":2,\"readyToSave\":false}\n```");
+
+        TeacherPersonaController teacherController = new TeacherPersonaController(
+                mock(AiPersonaRepository.class), classroomRepo, mock(FaqCacheEntryRepository.class),
+                authService, geminiService, rateLimitService, objectMapper);
+
+        var res = teacherController.profileChat("Bearer t11", new TeacherPersonaController.TeacherPersonaChatRequest(
+                56L, List.of(new TeacherPersonaController.TeacherPersonaChatTurn("user", "สอนแบบใจเย็น")), ""));
+        assertEquals(2, res.step());
+        assertEquals(500, res.teacherPersona().length());
+        assertFalse(res.teacherPersona().matches(".*[\\r\\n\\t\\[\\]\"<>].*"));
+        assertEquals(List.of("ใจดี เป็นกันเอง", "ถามนำทีละขั้น"), res.traits());
+        assertEquals(List.of("เน้นตั้งคำถามย่อย", "ชอบสรุปสั้นท้ายบท"), res.suggestedReplies());
+
+        // Student NORMAL mode injects personaSummary and disables FAQ cache
+        StudentGoalItemRepository goalRepo = mock(StudentGoalItemRepository.class);
+        FaqCacheEntryRepository faqRepo = mock(FaqCacheEntryRepository.class);
+        ChatbotController chatbot = buildBonusTestChatbot(goalRepo, faqRepo, mock(GeminiService.class), mock(StudentActivityRepository.class));
+        UserAccount student = user(80L, "STUDENT", "โรงเรียน ก");
+        student.setDisplayName("น้องเกม");
+        StudentGoalItem goalItem = new StudentGoalItem();
+        goalItem.setStudentId(80L);
+        goalItem.setClassroomId(90L);
+        goalItem.setPersonaSummary("ชอบคุยสนุกเป็นกันเอง · เข้าใจง่ายผ่านตัวอย่างใกล้ตัว");
+        when(goalRepo.findFirstByStudentIdAndClassroomId(80L, 90L)).thenReturn(Optional.of(goalItem));
+
+        ChatbotController.ChatRequest normalReq = new ChatbotController.ChatRequest(
+                List.of(new ChatbotController.ChatTurn("user", "แรงเสียดทานคืออะไร")),
+                90L, "", "น้องเกม", "ม.4", 20, false, 0, 5, 5, 0, 0, 0, 5, null, "NORMAL", 0, 0, false, "AUTO");
+        Object preparedNormal = ReflectionTestUtils.invokeMethod(chatbot, "prepareChat", student, normalReq);
+        assertNotNull(preparedNormal);
+        assertEquals(Boolean.FALSE, ReflectionTestUtils.invokeMethod(preparedNormal, "faqEligible"));
+        String systemPrompt = ReflectionTestUtils.invokeMethod(preparedNormal, "systemPrompt");
+        assertNotNull(systemPrompt);
+        assertTrue(systemPrompt.contains("บุคลิกและ Persona ของผู้เรียน"));
+        assertTrue(systemPrompt.contains("ชอบคุยสนุกเป็นกันเอง"));
     }
 
     private static UserAccount user(Long id, String role, String school) {
