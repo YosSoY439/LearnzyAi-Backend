@@ -33,8 +33,6 @@ public class DailyQuotaUsage {
 
     private int extraReserveApproved = 0;
 
-    private int parentPremiumBonus = 0;
-
     private LocalDateTime updatedAt = LocalDateTime.now();
 
     public Long getId() { return id; }
@@ -60,9 +58,6 @@ public class DailyQuotaUsage {
 
     public int getExtraReserveApproved() { return extraReserveApproved; }
     public void setExtraReserveApproved(int extraReserveApproved) { this.extraReserveApproved = Math.max(0, extraReserveApproved); }
-
-    public int getParentPremiumBonus() { return parentPremiumBonus; }
-    public void setParentPremiumBonus(int parentPremiumBonus) { this.parentPremiumBonus = Math.max(0, parentPremiumBonus); }
 
     public LocalDateTime getUpdatedAt() { return updatedAt; }
     public void setUpdatedAt(LocalDateTime updatedAt) { this.updatedAt = updatedAt == null ? LocalDateTime.now() : updatedAt; }

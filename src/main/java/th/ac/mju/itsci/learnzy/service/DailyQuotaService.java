@@ -7,17 +7,14 @@ import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.server.ResponseStatusException;
 import th.ac.mju.itsci.learnzy.entity.ClassroomStudent;
 import th.ac.mju.itsci.learnzy.entity.DailyQuotaUsage;
-import th.ac.mju.itsci.learnzy.entity.ParentStudentLink;
 import th.ac.mju.itsci.learnzy.entity.UserAccount;
 import th.ac.mju.itsci.learnzy.repository.ClassroomStudentRepository;
 import th.ac.mju.itsci.learnzy.repository.DailyQuotaUsageRepository;
-import th.ac.mju.itsci.learnzy.repository.ParentStudentLinkRepository;
 import th.ac.mju.itsci.learnzy.repository.UserAccountRepository;
 
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.*;
-import java.util.stream.Collectors;
 
 @Service
 public class DailyQuotaService {
@@ -26,27 +23,22 @@ public class DailyQuotaService {
     public static final int CLASSROOM_DAILY_LIMIT = 400;
     public static final int RESERVE_LOCK_PERCENT = 85;
     public static final int WARNING_PERCENT = 80;
-    public static final int PARENT_PREMIUM_DAILY_BONUS = 30;
 
     private final DailyQuotaUsageRepository quotaUsageRepository;
-    private final ParentStudentLinkRepository parentStudentLinkRepository;
     private final ClassroomStudentRepository classroomStudentRepository;
     private final UserAccountRepository userAccountRepository;
 
     @Autowired
     public DailyQuotaService(DailyQuotaUsageRepository quotaUsageRepository,
-                             ParentStudentLinkRepository parentStudentLinkRepository,
                              ClassroomStudentRepository classroomStudentRepository,
                              UserAccountRepository userAccountRepository) {
         this.quotaUsageRepository = quotaUsageRepository;
-        this.parentStudentLinkRepository = parentStudentLinkRepository;
         this.classroomStudentRepository = classroomStudentRepository;
         this.userAccountRepository = userAccountRepository;
     }
 
-    public DailyQuotaService(DailyQuotaUsageRepository quotaUsageRepository,
-                             ParentStudentLinkRepository parentStudentLinkRepository) {
-        this(quotaUsageRepository, parentStudentLinkRepository, null, null);
+    public DailyQuotaService(DailyQuotaUsageRepository quotaUsageRepository) {
+        this(quotaUsageRepository, null, null);
     }
 
     public QuotaStatusView getStudentQuotaStatus(Long classroomId, Long studentId, String studentName) {
@@ -63,8 +55,7 @@ public class DailyQuotaService {
         int studentUsed = usage == null ? 0 : usage.getCoreTurnsUsed() + usage.getBonusTurnsUsed();
         int classroomUsed = Math.max(roomSum, studentUsed);
         int extraApproved = usage == null ? 0 : usage.getExtraReserveApproved();
-        int parentPremiumQuota = resolveParentPremiumQuota(studentId);
-        return buildStatusView(today, classroomId, studentUsed, extraApproved, parentPremiumQuota, classroomUsed);
+        return buildStatusView(today, classroomId, studentUsed, extraApproved, classroomUsed);
     }
 
     public TeacherClassroomQuotaView getTeacherClassroomQuota(Long classroomId) {
@@ -115,14 +106,12 @@ public class DailyQuotaService {
                 STUDENT_DAILY_LIMIT,
                 0,
                 0,
-                0,
                 classroomUsed,
                 CLASSROOM_DAILY_LIMIT,
                 classroomPercent,
                 classroomWarning,
                 classroomReserveLock,
                 classroomReviewMode,
-                false,
                 roomNotice
         );
 
@@ -179,8 +168,6 @@ public class DailyQuotaService {
             String clean = studentName.trim();
             usage.setStudentName(clean.length() > 120 ? clean.substring(0, 120) : clean);
         }
-        int premiumQuota = resolveParentPremiumQuota(studentId);
-        usage.setParentPremiumBonus(premiumQuota);
         if (isBonusMode) {
             usage.setBonusTurnsUsed(usage.getBonusTurnsUsed() + 1);
         } else {
@@ -193,7 +180,7 @@ public class DailyQuotaService {
         int roomSum = roomUsages.stream().mapToInt(u -> u.getCoreTurnsUsed() + u.getBonusTurnsUsed()).sum();
         int studentUsed = saved.getCoreTurnsUsed() + saved.getBonusTurnsUsed();
         int classroomUsed = Math.max(roomSum, studentUsed);
-        return buildStatusView(today, classroomId, studentUsed, saved.getExtraReserveApproved(), premiumQuota, classroomUsed);
+        return buildStatusView(today, classroomId, studentUsed, saved.getExtraReserveApproved(), classroomUsed);
     }
 
     private StudentQuotaRow toStudentRow(LocalDate today, Long classroomId, Long studentId,
@@ -201,8 +188,7 @@ public class DailyQuotaService {
         int core = usage == null ? 0 : usage.getCoreTurnsUsed();
         int bonus = usage == null ? 0 : usage.getBonusTurnsUsed();
         int extra = usage == null ? 0 : usage.getExtraReserveApproved();
-        int premium = resolveParentPremiumQuota(studentId);
-        QuotaStatusView view = buildStatusView(today, classroomId, core + bonus, extra, premium, classroomUsed);
+        QuotaStatusView view = buildStatusView(today, classroomId, core + bonus, extra, classroomUsed);
         return new StudentQuotaRow(
                 studentId,
                 studentName == null ? "" : studentName,
@@ -211,32 +197,27 @@ public class DailyQuotaService {
                 core + bonus,
                 view.studentLimit(),
                 extra,
-                premium,
                 view.studentPercent(),
                 view.warning80(),
                 view.bonusLockedByReserve(),
-                view.reviewModeOnly(),
-                view.hasParentPremium()
+                view.reviewModeOnly()
         );
     }
 
     private QuotaStatusView buildStatusView(LocalDate today, Long classroomId, int studentUsed,
-                                            int extraApproved, int parentPremiumQuota, int classroomUsed) {
-        boolean hasParentPremium = parentPremiumQuota > 0;
-        int studentLimit = STUDENT_DAILY_LIMIT + Math.max(0, extraApproved) + Math.max(0, parentPremiumQuota);
+                                            int extraApproved, int classroomUsed) {
+        int studentLimit = STUDENT_DAILY_LIMIT + Math.max(0, extraApproved);
         int studentPercent = Math.min(100, (int) Math.round((studentUsed * 100.0) / Math.max(1, studentLimit)));
         int classroomLimit = CLASSROOM_DAILY_LIMIT;
         int classroomPercent = Math.min(100, (int) Math.round((classroomUsed * 100.0) / Math.max(1, classroomLimit)));
 
-        boolean bypassClassroomLimit = hasParentPremium && studentUsed < studentLimit;
-        boolean reviewModeOnly = !bypassClassroomLimit && (studentUsed >= studentLimit || classroomUsed >= classroomLimit);
-        boolean bonusLockedByReserve = reviewModeOnly || (hasParentPremium
-                ? studentPercent >= RESERVE_LOCK_PERCENT
-                : (studentPercent >= RESERVE_LOCK_PERCENT
-                        || (classroomPercent >= RESERVE_LOCK_PERCENT && extraApproved <= 0)));
+        boolean reviewModeOnly = studentUsed >= studentLimit || classroomUsed >= classroomLimit;
+        boolean bonusLockedByReserve = reviewModeOnly
+                || studentPercent >= RESERVE_LOCK_PERCENT
+                || (classroomPercent >= RESERVE_LOCK_PERCENT && extraApproved <= 0);
         boolean warning80 = reviewModeOnly || bonusLockedByReserve
                 || studentPercent >= WARNING_PERCENT
-                || (!hasParentPremium && classroomPercent >= WARNING_PERCENT);
+                || classroomPercent >= WARNING_PERCENT;
 
         String notice = "";
         if (reviewModeOnly) {
@@ -244,10 +225,8 @@ public class DailyQuotaService {
         } else if (bonusLockedByReserve) {
             notice = "โควตาถึงระดับ 85% แล้ว — สงวนโควตา 15% สุดท้ายสำหรับงานหลักก่อนโจทย์ Bonus";
         } else if (warning80) {
-            int maxPct = hasParentPremium ? studentPercent : Math.max(studentPercent, classroomPercent);
+            int maxPct = Math.max(studentPercent, classroomPercent);
             notice = "ใช้โควตา AI ประจำวันไปแล้ว " + maxPct + "% (ใกล้ถึงขีดจำกัดรายวัน)";
-        } else if (hasParentPremium) {
-            notice = "เปิดใช้งานโควตาเสริมส่วนตัว Parent Premium (+" + parentPremiumQuota + " ครั้ง/วัน)";
         }
 
         return new QuotaStatusView(
@@ -256,7 +235,6 @@ public class DailyQuotaService {
                 studentUsed,
                 studentLimit,
                 extraApproved,
-                parentPremiumQuota,
                 studentPercent,
                 classroomUsed,
                 classroomLimit,
@@ -264,24 +242,8 @@ public class DailyQuotaService {
                 warning80,
                 bonusLockedByReserve,
                 reviewModeOnly,
-                hasParentPremium,
                 notice
         );
-    }
-
-    private int resolveParentPremiumQuota(Long studentId) {
-        if (studentId == null || parentStudentLinkRepository == null) {
-            return 0;
-        }
-        List<ParentStudentLink> links = safeList(parentStudentLinkRepository.findByStudentIdOrderByCreatedAtDesc(studentId));
-        int best = 0;
-        for (ParentStudentLink link : links) {
-            if (link.getParentUserId() != null && link.isPdpaConsentAccepted() && link.isParentPremiumActive()) {
-                int quota = link.getPremiumDailyQuota() > 0 ? link.getPremiumDailyQuota() : PARENT_PREMIUM_DAILY_BONUS;
-                best = Math.max(best, quota);
-            }
-        }
-        return best;
     }
 
     private DailyQuotaUsage newUsage(LocalDate today, Long classroomId, Long studentId, String studentName) {
@@ -314,7 +276,6 @@ public class DailyQuotaService {
             int studentUsed,
             int studentLimit,
             int studentExtraApproved,
-            int parentPremiumQuota,
             int studentPercent,
             int classroomUsed,
             int classroomLimit,
@@ -322,7 +283,6 @@ public class DailyQuotaService {
             boolean warning80,
             boolean bonusLockedByReserve,
             boolean reviewModeOnly,
-            boolean hasParentPremium,
             String notice) {}
 
     public record StudentQuotaRow(
@@ -333,12 +293,10 @@ public class DailyQuotaService {
             int totalUsed,
             int studentLimit,
             int extraReserveApproved,
-            int parentPremiumQuota,
             int percent,
             boolean warning80,
             boolean bonusLockedByReserve,
-            boolean reviewModeOnly,
-            boolean hasParentPremium) {}
+            boolean reviewModeOnly) {}
 
     public record TeacherClassroomQuotaView(
             QuotaStatusView classroomStatus,
