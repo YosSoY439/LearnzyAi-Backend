@@ -20,7 +20,7 @@ import java.util.*;
 public class DailyQuotaService {
 
     public static final int STUDENT_DAILY_LIMIT = 30;
-    public static final int CLASSROOM_DAILY_LIMIT = 400;
+    public static final int CLASSROOM_DAILY_LIMIT = 1200;
     public static final int RESERVE_LOCK_PERCENT = 85;
     public static final int WARNING_PERCENT = 80;
 

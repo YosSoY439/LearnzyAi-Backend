@@ -24,11 +24,11 @@ public class RateLimitService {
     @Value("${learnzy.ratelimit.chat-per-minute:12}")
     private int chatRequestsPerMinute = 12;
 
-    @Value("${learnzy.ratelimit.login-per-minute:150}")
-    private int loginRequestsPerMinute = 150;
+    @Value("${learnzy.ratelimit.login-per-minute:300}")
+    private int loginRequestsPerMinute = 300;
 
-    @Value("${learnzy.ratelimit.register-per-minute:25}")
-    private int registerRequestsPerMinute = 25;
+    @Value("${learnzy.ratelimit.register-per-minute:150}")
+    private int registerRequestsPerMinute = 150;
 
     public void checkChatQuota(String userKey) {
         ConcurrentHashMap<String, Deque<Long>> bucket = (userKey != null && userKey.startsWith("guest:"))

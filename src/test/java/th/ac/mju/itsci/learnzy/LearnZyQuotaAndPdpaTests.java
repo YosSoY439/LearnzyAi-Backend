@@ -361,6 +361,52 @@ class LearnZyQuotaAndPdpaTests {
         assertNull(response.get("quotaStatus"));
     }
 
+    @Test
+    void classroomDailyLimit1200Matches80And85And100PercentThresholds() {
+        assertEquals(1200, DailyQuotaService.CLASSROOM_DAILY_LIMIT);
+
+        DailyQuotaUsageRepository quotaRepo = mock(DailyQuotaUsageRepository.class);
+        DailyQuotaService service = new DailyQuotaService(quotaRepo);
+
+        DailyQuotaUsage studentUsage = new DailyQuotaUsage();
+        studentUsage.setUsageDate(LocalDate.now());
+        studentUsage.setClassroomId(90L);
+        studentUsage.setStudentId(80L);
+        studentUsage.setCoreTurnsUsed(5);
+
+        DailyQuotaUsage classBatch = new DailyQuotaUsage();
+        classBatch.setUsageDate(LocalDate.now());
+        classBatch.setClassroomId(90L);
+        classBatch.setStudentId(81L);
+
+        when(quotaRepo.findFirstByUsageDateAndClassroomIdAndStudentId(LocalDate.now(), 90L, 80L))
+                .thenReturn(Optional.of(studentUsage));
+        when(quotaRepo.findByUsageDateAndClassroomId(LocalDate.now(), 90L))
+                .thenReturn(List.of(studentUsage, classBatch));
+
+        // 80% of 1200 = 960 -> warning80 only
+        classBatch.setCoreTurnsUsed(955);
+        DailyQuotaService.QuotaStatusView at80 = service.getStudentQuotaStatus(90L, 80L, "น้องเกม");
+        assertEquals(1200, at80.classroomLimit());
+        assertEquals(80, at80.classroomPercent());
+        assertTrue(at80.warning80());
+        assertFalse(at80.bonusLockedByReserve());
+        assertFalse(at80.reviewModeOnly());
+
+        // 85% of 1200 = 1020 -> bonusLockedByReserve
+        classBatch.setCoreTurnsUsed(1015);
+        DailyQuotaService.QuotaStatusView at85 = service.getStudentQuotaStatus(90L, 80L, "น้องเกม");
+        assertEquals(85, at85.classroomPercent());
+        assertTrue(at85.bonusLockedByReserve());
+        assertFalse(at85.reviewModeOnly());
+
+        // 100% of 1200 = 1200 -> reviewModeOnly
+        classBatch.setCoreTurnsUsed(1195);
+        DailyQuotaService.QuotaStatusView at100 = service.getStudentQuotaStatus(90L, 80L, "น้องเกม");
+        assertEquals(100, at100.classroomPercent());
+        assertTrue(at100.reviewModeOnly());
+    }
+
     private ChatbotController chatbotController(GeminiService geminiService,
                                                 DailyQuotaService dailyQuotaService,
                                                 List<CourseMaterial> materials) {

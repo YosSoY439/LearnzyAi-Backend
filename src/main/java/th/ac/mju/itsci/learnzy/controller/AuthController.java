@@ -261,7 +261,11 @@ public class AuthController {
     }
 
     private String clientIpOf(HttpServletRequest request) {
-        return request != null && request.getRemoteAddr() != null ? request.getRemoteAddr() : "unknown";
+        if (request == null) return "unknown";
+        String remote = request.getRemoteAddr();
+        if (remote == null || remote.isBlank()) return "unknown";
+        String cleanRemote = remote.trim();
+        return cleanRemote.length() > 64 ? cleanRemote.substring(0, 64) : cleanRemote;
     }
 
     public record RegisterRequest(String username, String password, String displayName,

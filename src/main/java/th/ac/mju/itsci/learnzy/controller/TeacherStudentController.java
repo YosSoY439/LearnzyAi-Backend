@@ -340,6 +340,47 @@ public class TeacherStudentController {
         return getClassroomRoster(authHeader, classroomId);
     }
 
+    // 6b. เปลี่ยน/รีเซ็ต PIN 5 หลักของนักเรียนที่อยู่ในห้องเรียนนี้
+    @PutMapping("/classrooms/{classroomId}/students/{studentId}/pin")
+    @Transactional
+    public StudentItemView resetStudentPin(
+            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authHeader,
+            @PathVariable("classroomId") Long classroomId,
+            @PathVariable("studentId") Long studentId,
+            @RequestBody(required = false) ResetStudentPinRequest request) {
+        UserAccount caller = authService.requireUser(authHeader, "TEACHER", "ADMIN");
+        Classroom classroom = classroomRepository.findById(classroomId)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "ไม่พบห้องเรียน"));
+        authService.verifyClassroomAccess(caller, classroom);
+
+        UserAccount student = userAccountRepository.findById(studentId)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "ไม่พบบัญชีนักเรียน"));
+        if (!"STUDENT".equalsIgnoreCase(student.getRole())) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "เปลี่ยน PIN ได้เฉพาะบัญชีนักเรียนเท่านั้น");
+        }
+        if (!classroomStudentRepository.existsByClassroomIdAndStudentId(classroomId, studentId)) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "ไม่พบนักเรียนคนนี้ในห้องเรียน");
+        }
+
+        String rawCode = request == null ? null : request.studentCode();
+        String cleanCode = rawCode == null ? "" : rawCode.trim();
+        if (!cleanCode.matches("^\\d{5}$")) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "กรุณากรอก PIN เป็นตัวเลข 5 หลัก (เช่น 65001)");
+        }
+
+        List<UserAccount> matches = userAccountRepository.findByRoleAndStudentCodeIgnoreCase("STUDENT", cleanCode);
+        boolean duplicate = matches != null && matches.stream()
+                .anyMatch(m -> !Objects.equals(m.getId(), studentId));
+        if (duplicate) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT,
+                    "PIN " + cleanCode + " ถูกใช้งานแล้ว กรุณาใช้ PIN อื่น");
+        }
+
+        student.setStudentCode(cleanCode);
+        UserAccount saved = userAccountRepository.save(student);
+        return toViews(List.of(saved)).getFirst();
+    }
+
     // 7. อนุมัติคำขอเข้าห้องเรียนของนักเรียน (เพิ่มนักเรียนเข้าห้องเรียนและเปลี่ยนสถานะคำขอเป็น APPROVED)
     @PostMapping("/classrooms/{classroomId}/join-requests/{requestId}/approve")
     @Transactional
@@ -497,6 +538,7 @@ public class TeacherStudentController {
     public record CreateStudentRequest(String displayName, String studentCode, String gradeLevel, String interests, Long classroomId) {}
     public record EnrollStudentRequest(Long studentId, String displayName, String studentCode, String gradeLevel, String interests) {}
     public record BatchEnrollRequest(List<Long> studentIds) {}
+    public record ResetStudentPinRequest(String studentCode) {}
     public record StudentItemView(Long id, String username, String displayName, String studentCode,
                                   String gradeLevel, String interests, String avatarData, boolean passwordless,
                                   List<Long> classroomIds, List<String> roomNames) {}

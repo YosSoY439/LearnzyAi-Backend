@@ -7,16 +7,27 @@ import org.apache.pdfbox.pdmodel.font.PDType1Font;
 import org.apache.pdfbox.pdmodel.font.Standard14Fonts;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import org.springframework.boot.web.servlet.FilterRegistrationBean;
+import org.springframework.core.Ordered;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
+import org.springframework.mock.web.MockFilterChain;
+import org.springframework.mock.web.MockHttpServletRequest;
+import org.springframework.mock.web.MockHttpServletResponse;
 import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.test.util.ReflectionTestUtils;
+import org.springframework.web.filter.CorsFilter;
 import org.springframework.web.server.ResponseStatusException;
+import th.ac.mju.itsci.learnzy.config.WebConfig;
+import th.ac.mju.itsci.learnzy.controller.AuthController;
 import th.ac.mju.itsci.learnzy.controller.ChatbotController;
 import th.ac.mju.itsci.learnzy.controller.SchoolController;
+import th.ac.mju.itsci.learnzy.controller.SchoolUserController;
 import th.ac.mju.itsci.learnzy.controller.StudentEngagementController;
 import th.ac.mju.itsci.learnzy.controller.StudentGoalItemController;
 import th.ac.mju.itsci.learnzy.controller.TeacherAnalyticsController;
 import th.ac.mju.itsci.learnzy.controller.TeacherMaterialController;
+import th.ac.mju.itsci.learnzy.controller.TeacherStudentController;
 import th.ac.mju.itsci.learnzy.entity.AiPersona;
 import th.ac.mju.itsci.learnzy.entity.Classroom;
 import th.ac.mju.itsci.learnzy.entity.CourseDocument;
@@ -25,6 +36,7 @@ import th.ac.mju.itsci.learnzy.entity.StudentGoalItem;
 import th.ac.mju.itsci.learnzy.entity.TutorChatMessage;
 import th.ac.mju.itsci.learnzy.entity.UserAccount;
 import th.ac.mju.itsci.learnzy.repository.AiPersonaRepository;
+import th.ac.mju.itsci.learnzy.repository.ClassroomJoinRequestRepository;
 import th.ac.mju.itsci.learnzy.repository.ClassroomRepository;
 import th.ac.mju.itsci.learnzy.repository.ClassroomStudentRepository;
 import th.ac.mju.itsci.learnzy.repository.CourseDocumentRepository;
@@ -1451,6 +1463,137 @@ class LearnZySecurityAndCoreUnitTests {
                 new RateLimitService(),
                 authService,
                 objectMapper);
+    }
+
+    // --- 7. Production-Readiness: CORS Error Filter, Classroom RateLimits & XFF, Teacher PIN Reset ---
+
+    @Test
+    void webConfigRegistersHighestPrecedenceCorsFilterForApiAndError() throws Exception {
+        WebConfig config = new WebConfig();
+        ReflectionTestUtils.setField(config, "allowedOrigins", " https://learnzy.example.com/ , http://localhost:* ");
+
+        FilterRegistrationBean<CorsFilter> bean = config.corsFilterRegistration();
+        assertEquals(Ordered.HIGHEST_PRECEDENCE, bean.getOrder());
+        assertTrue(bean.getUrlPatterns().contains("/api/*"));
+        assertTrue(bean.getUrlPatterns().contains("/error"));
+
+        MockHttpServletRequest req = new MockHttpServletRequest("GET", "/error");
+        req.addHeader(HttpHeaders.ORIGIN, "https://learnzy.example.com");
+        MockHttpServletResponse res = new MockHttpServletResponse();
+        bean.getFilter().doFilter(req, res, new MockFilterChain());
+
+        assertEquals("https://learnzy.example.com", res.getHeader(HttpHeaders.ACCESS_CONTROL_ALLOW_ORIGIN));
+    }
+
+    @Test
+    void rateLimitServiceDefaultsAreClassroomSafeAndAuthControllerReadsXForwardedFor() {
+        RateLimitService service = new RateLimitService();
+        for (int i = 0; i < 150; i++) {
+            assertDoesNotThrow(() -> service.checkRegisterQuota("school-nat-ip"));
+        }
+        assertEquals(HttpStatus.TOO_MANY_REQUESTS,
+                assertThrows(ResponseStatusException.class, () -> service.checkRegisterQuota("school-nat-ip")).getStatusCode());
+
+        for (int i = 0; i < 300; i++) {
+            assertDoesNotThrow(() -> service.checkLoginQuota("school-nat-ip"));
+        }
+        assertEquals(HttpStatus.TOO_MANY_REQUESTS,
+                assertThrows(ResponseStatusException.class, () -> service.checkLoginQuota("school-nat-ip")).getStatusCode());
+
+        RateLimitService rateSpy = mock(RateLimitService.class);
+        UserAccountRepository userRepo = mock(UserAccountRepository.class);
+        when(userRepo.findByRoleAndStudentCodeIgnoreCase("STUDENT", "65001")).thenReturn(List.of());
+        AuthController authController = new AuthController(
+                mock(AuthService.class),
+                userRepo,
+                mock(ClassroomRepository.class),
+                mock(ClassroomStudentRepository.class),
+                mock(ClassroomJoinRequestRepository.class),
+                rateSpy);
+
+        MockHttpServletRequest xffReq = new MockHttpServletRequest();
+        xffReq.setRemoteAddr(" 203.0.113.42 ");
+        xffReq.addHeader("X-Forwarded-For", "198.51.100.99, 10.0.0.1");
+        authController.studentPinEnter(new AuthController.StudentPinEnterRequest("65001", null), xffReq);
+        verify(rateSpy).checkLoginQuota("203.0.113.42");
+        verify(rateSpy, never()).checkLoginQuota("198.51.100.99");
+
+        MockHttpServletRequest longRemoteReq = new MockHttpServletRequest();
+        longRemoteReq.setRemoteAddr("a".repeat(80));
+        authController.studentPinEnter(new AuthController.StudentPinEnterRequest("65001", null), longRemoteReq);
+        verify(rateSpy).checkLoginQuota("a".repeat(64));
+
+        MockHttpServletRequest fallbackReq = new MockHttpServletRequest();
+        fallbackReq.setRemoteAddr("192.168.1.9");
+        authController.studentPinEnter(new AuthController.StudentPinEnterRequest("65001", null), fallbackReq);
+        verify(rateSpy).checkLoginQuota("192.168.1.9");
+
+        authController.studentPinEnter(new AuthController.StudentPinEnterRequest("65001", null));
+        verify(rateSpy).checkLoginQuota("unknown");
+    }
+
+    @Test
+    void teacherResetStudentPinValidatesFormatUniquenessEnrollmentAndUpdatesCode() {
+        ClassroomRepository classroomRepo = mock(ClassroomRepository.class);
+        ClassroomStudentRepository enrollmentRepo = mock(ClassroomStudentRepository.class);
+        UserAccountRepository userRepo = mock(UserAccountRepository.class);
+        AuthService authService = mock(AuthService.class);
+
+        UserAccount teacher = user(10L, "TEACHER", "โรงเรียน ก");
+        Classroom room = new Classroom();
+        room.setId(90L);
+        room.setOwnerTeacherId(10L);
+
+        UserAccount student = user(80L, "STUDENT", "โรงเรียน ก");
+        student.setUsername("stu_80");
+        student.setDisplayName("น้องเกม");
+        student.setStudentCode("11111");
+
+        UserAccount otherStudent = user(81L, "STUDENT", "โรงเรียน ก");
+        otherStudent.setStudentCode("65002");
+
+        when(authService.requireUser("Bearer t10", "TEACHER", "ADMIN")).thenReturn(teacher);
+        when(classroomRepo.findById(90L)).thenReturn(Optional.of(room));
+        doNothing().when(authService).verifyClassroomAccess(teacher, room);
+        when(userRepo.findById(80L)).thenReturn(Optional.of(student));
+        when(enrollmentRepo.existsByClassroomIdAndStudentId(90L, 80L)).thenReturn(true);
+        when(userRepo.findByRoleAndStudentCodeIgnoreCase("STUDENT", "65002")).thenReturn(List.of(otherStudent));
+        when(userRepo.findByRoleAndStudentCodeIgnoreCase("STUDENT", "65003")).thenReturn(List.of());
+        when(userRepo.save(any(UserAccount.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        TeacherStudentController controller = new TeacherStudentController(
+                classroomRepo,
+                enrollmentRepo,
+                mock(ClassroomJoinRequestRepository.class),
+                userRepo,
+                mock(SchoolUserController.class),
+                authService);
+
+        // Invalid 5-digit PIN -> 400
+        assertEquals(HttpStatus.BAD_REQUEST, assertThrows(ResponseStatusException.class,
+                () -> controller.resetStudentPin("Bearer t10", 90L, 80L,
+                        new TeacherStudentController.ResetStudentPinRequest("123ab"))).getStatusCode());
+
+        // Duplicate PIN owned by another student -> 409
+        ResponseStatusException conflict = assertThrows(ResponseStatusException.class,
+                () -> controller.resetStudentPin("Bearer t10", 90L, 80L,
+                        new TeacherStudentController.ResetStudentPinRequest("65002")));
+        assertEquals(HttpStatus.CONFLICT, conflict.getStatusCode());
+        assertTrue(conflict.getReason() != null && conflict.getReason().contains("65002"));
+
+        // Unenrolled student -> 404
+        when(enrollmentRepo.existsByClassroomIdAndStudentId(90L, 80L)).thenReturn(false);
+        assertEquals(HttpStatus.NOT_FOUND, assertThrows(ResponseStatusException.class,
+                () -> controller.resetStudentPin("Bearer t10", 90L, 80L,
+                        new TeacherStudentController.ResetStudentPinRequest("65003"))).getStatusCode());
+
+        // Valid update -> updates and returns StudentItemView
+        when(enrollmentRepo.existsByClassroomIdAndStudentId(90L, 80L)).thenReturn(true);
+        TeacherStudentController.StudentItemView updated = controller.resetStudentPin(
+                "Bearer t10", 90L, 80L, new TeacherStudentController.ResetStudentPinRequest(" 65003 "));
+        assertEquals(80L, updated.id());
+        assertEquals("65003", updated.studentCode());
+        assertEquals("น้องเกม", updated.displayName());
     }
 
     private static UserAccount user(Long id, String role, String school) {
