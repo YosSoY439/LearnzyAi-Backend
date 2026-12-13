@@ -12,6 +12,7 @@ import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.web.context.request.async.AsyncRequestTimeoutException;
 import org.springframework.web.multipart.MaxUploadSizeExceededException;
 import org.springframework.web.server.ResponseStatusException;
+import org.springframework.web.servlet.resource.NoResourceFoundException;
 
 import java.util.Map;
 
@@ -79,6 +80,17 @@ public class ApiExceptionHandler {
                         "status", HttpStatus.SERVICE_UNAVAILABLE.value(),
                         "error", "Service Unavailable",
                         "message", "ผู้ช่วยสอนใช้เวลาตอบนานกว่าปกติ กรุณากดลองส่งอีกครั้ง"
+                ));
+    }
+
+    @ExceptionHandler(NoResourceFoundException.class)
+    public ResponseEntity<Map<String, Object>> handleNotFound(NoResourceFoundException exception) {
+        return ResponseEntity.status(HttpStatus.NOT_FOUND)
+                .contentType(MediaType.APPLICATION_JSON)
+                .body(Map.of(
+                        "status", HttpStatus.NOT_FOUND.value(),
+                        "error", "Not Found",
+                        "message", "ไม่พบเส้นทางบริการที่ร้องขอ (ระบบอาจกำลังอัปเดต กรุณารอสักครู่แล้วลองใหม่)"
                 ));
     }
 
