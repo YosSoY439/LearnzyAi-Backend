@@ -333,6 +333,34 @@ class LearnZyQuotaAndPdpaTests {
         assertTrue(activeLicense.isActive());
     }
 
+    @Test
+    void chatStillSucceedsWhenQuotaRecordUsageThrowsDatabaseError() {
+        DailyQuotaUsageRepository quotaRepo = mock(DailyQuotaUsageRepository.class);
+        when(quotaRepo.findFirstByUsageDateAndClassroomIdAndStudentId(LocalDate.now(), 90L, 80L))
+                .thenReturn(Optional.empty());
+        when(quotaRepo.findByUsageDateAndClassroomId(LocalDate.now(), 90L))
+                .thenReturn(List.of());
+        when(quotaRepo.save(any(DailyQuotaUsage.class)))
+                .thenThrow(new RuntimeException("Field 'parent_premium_bonus' doesn't have a default value"));
+
+        DailyQuotaService quotaService = new DailyQuotaService(quotaRepo);
+        GeminiService geminiService = mock(GeminiService.class);
+        when(geminiService.askChatbotRouted(anyString(), any(), anyString()))
+                .thenReturn(new GeminiService.ChatGenerationResult(
+                        "ขั้นตอนแรก ลองกำหนดตัวแปรรับค่าราคาสินค้าก่อนดีไหมครับ\n[[LEARNZY_META:{\"topic\":\"อัลกอริทึม\",\"masteryDelta\":0,\"hintLevel\":0,\"selfSolved\":false,\"aiRiskFlag\":\"NONE\",\"aiRiskNote\":\"\",\"quickQuiz\":null,\"suggestedActions\":[],\"suggestedQuestions\":[]}]]",
+                        "FLASH_LITE", false));
+
+        ChatbotController controller = chatbotController(geminiService, quotaService, List.of());
+        ChatbotController.ChatRequest req = new ChatbotController.ChatRequest(
+                List.of(new ChatbotController.ChatTurn("user", "ช่วยชวนคิดขั้นตอนแรกหน่อยครับ")),
+                90L, null, "น้องเกม", "ม.4", 0,
+                false, 0, 1, 5, 0, 0, 0, 0, null);
+
+        Map<String, Object> response = assertDoesNotThrow(() -> controller.chat("Bearer stu80", req));
+        assertTrue(String.valueOf(response.get("reply")).contains("ขั้นตอนแรก"));
+        assertNull(response.get("quotaStatus"));
+    }
+
     private ChatbotController chatbotController(GeminiService geminiService,
                                                 DailyQuotaService dailyQuotaService,
                                                 List<CourseMaterial> materials) {

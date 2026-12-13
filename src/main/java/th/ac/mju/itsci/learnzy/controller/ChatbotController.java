@@ -632,21 +632,27 @@ public class ChatbotController {
 
         if (dailyQuotaService != null && "STUDENT".equalsIgnoreCase(user.getRole())
                 && classroom != null && classroom.getId() != null && user.getId() != null) {
-            DailyQuotaService.QuotaStatusView quotaStatus = dailyQuotaService.getStudentQuotaStatus(
-                    classroom.getId(), user.getId(), studentName);
-            if (quotaStatus.reviewModeOnly()) {
-                String reviewReply = buildReviewModeReply(classroom, availableMaterials);
-                return new PreparedChat(
-                        user, classroom, subject, scaffoldingLevel, personaKey,
-                        studentName, studentGrade, latestUserText, hasImage,
-                        Boolean.TRUE.equals(request.pastedThisTurn()), false, false, turnTabSwitches,
-                        learningMode, comboStreak,
-                        risk, false, null, null, "", List.of(), List.of(),
-                        reviewReply, quotaStatus);
-            }
-            if ("BONUS".equals(learningMode) && quotaStatus.bonusLockedByReserve()) {
-                throw new ResponseStatusException(HttpStatus.TOO_MANY_REQUESTS,
-                        "โควตา AI ประจำวันถึง 85% แล้ว ระบบสงวนโควตา 15% สุดท้ายไว้สำหรับงานหลักก่อนโจทย์ Bonus (สามารถขอโควตาเสริมจากครูได้)");
+            try {
+                DailyQuotaService.QuotaStatusView quotaStatus = dailyQuotaService.getStudentQuotaStatus(
+                        classroom.getId(), user.getId(), studentName);
+                if (quotaStatus.reviewModeOnly()) {
+                    String reviewReply = buildReviewModeReply(classroom, availableMaterials);
+                    return new PreparedChat(
+                            user, classroom, subject, scaffoldingLevel, personaKey,
+                            studentName, studentGrade, latestUserText, hasImage,
+                            Boolean.TRUE.equals(request.pastedThisTurn()), false, false, turnTabSwitches,
+                            learningMode, comboStreak,
+                            risk, false, null, null, "", List.of(), List.of(),
+                            reviewReply, quotaStatus);
+                }
+                if ("BONUS".equals(learningMode) && quotaStatus.bonusLockedByReserve()) {
+                    throw new ResponseStatusException(HttpStatus.TOO_MANY_REQUESTS,
+                            "โควตา AI ประจำวันถึง 85% แล้ว ระบบสงวนโควตา 15% สุดท้ายไว้สำหรับงานหลักก่อนโจทย์ Bonus (สามารถขอโควตาเสริมจากครูได้)");
+                }
+            } catch (ResponseStatusException rse) {
+                throw rse;
+            } catch (Exception ex) {
+                System.err.println("Warning: daily quota check skipped: " + ex.getMessage());
             }
         }
 
@@ -1280,10 +1286,14 @@ public class ChatbotController {
         if (dailyQuotaService != null && prepared.user() != null
                 && "STUDENT".equalsIgnoreCase(prepared.user().getRole())
                 && roomId != null && studentId != null) {
-            DailyQuotaService.QuotaStatusView updatedQuota = dailyQuotaService.recordUsage(
-                    roomId, studentId, prepared.studentName(), "BONUS".equals(prepared.learningMode()));
-            if (updatedQuota != null) {
-                result.put("quotaStatus", updatedQuota);
+            try {
+                DailyQuotaService.QuotaStatusView updatedQuota = dailyQuotaService.recordUsage(
+                        roomId, studentId, prepared.studentName(), "BONUS".equals(prepared.learningMode()));
+                if (updatedQuota != null) {
+                    result.put("quotaStatus", updatedQuota);
+                }
+            } catch (Exception ex) {
+                System.err.println("Warning: failed to record daily quota usage: " + ex.getMessage());
             }
         }
         return result;

@@ -54,6 +54,39 @@ public class DatabaseCharsetInitializer {
                     System.err.println("Warning: could not convert table `" + table + "` to utf8mb4: " + ex.getMessage());
                 }
             }
+
+            // Drop orphaned strict-mode NOT NULL column left over from removed Parent Premium feature
+            Integer hasOrphanPremiumCol = jdbcTemplate.queryForObject(
+                    "SELECT COUNT(*) FROM information_schema.COLUMNS "
+                            + "WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'daily_quota_usages' AND COLUMN_NAME = 'parent_premium_bonus'",
+                    Integer.class,
+                    dbName);
+            if (hasOrphanPremiumCol != null && hasOrphanPremiumCol > 0) {
+                try {
+                    jdbcTemplate.execute("ALTER TABLE daily_quota_usages DROP COLUMN parent_premium_bonus");
+                    System.out.println("Dropped orphaned column daily_quota_usages.parent_premium_bonus");
+                } catch (Exception ex) {
+                    try {
+                        jdbcTemplate.execute("ALTER TABLE daily_quota_usages MODIFY COLUMN parent_premium_bonus INT NULL DEFAULT 0");
+                    } catch (Exception ignored) { }
+                    System.err.println("Warning: could not drop daily_quota_usages.parent_premium_bonus: " + ex.getMessage());
+                }
+            }
+
+            // Backfill NULL values and ensure default 0 for student_goal_items.bonus_solved_count
+            Integer hasBonusCol = jdbcTemplate.queryForObject(
+                    "SELECT COUNT(*) FROM information_schema.COLUMNS "
+                            + "WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'student_goal_items' AND COLUMN_NAME = 'bonus_solved_count'",
+                    Integer.class,
+                    dbName);
+            if (hasBonusCol != null && hasBonusCol > 0) {
+                try {
+                    jdbcTemplate.execute("UPDATE student_goal_items SET bonus_solved_count = 0 WHERE bonus_solved_count IS NULL");
+                    jdbcTemplate.execute("ALTER TABLE student_goal_items MODIFY COLUMN bonus_solved_count INT NOT NULL DEFAULT 0");
+                } catch (Exception ex) {
+                    System.err.println("Warning: could not normalize student_goal_items.bonus_solved_count: " + ex.getMessage());
+                }
+            }
         } catch (Exception ex) {
             System.err.println("Warning: utf8mb4 charset check skipped: " + ex.getMessage());
         }

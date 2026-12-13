@@ -36,7 +36,8 @@ public class StudentGoalItem {
     @Column(length = 300)
     private String personaSummary = "";
 
-    private int bonusSolvedCount = 0;
+    @Column(columnDefinition = "integer default 0")
+    private Integer bonusSolvedCount = 0;
 
     private int xp = 0;
     private int stage = 1;
@@ -72,8 +73,8 @@ public class StudentGoalItem {
     public String getPersonaSummary() { return personaSummary == null ? "" : personaSummary; }
     public void setPersonaSummary(String personaSummary) { this.personaSummary = personaSummary == null ? "" : personaSummary; }
 
-    public int getBonusSolvedCount() { return bonusSolvedCount; }
-    public void setBonusSolvedCount(int bonusSolvedCount) { this.bonusSolvedCount = Math.max(0, bonusSolvedCount); }
+    public int getBonusSolvedCount() { return bonusSolvedCount == null ? 0 : bonusSolvedCount; }
+    public void setBonusSolvedCount(Integer bonusSolvedCount) { this.bonusSolvedCount = bonusSolvedCount == null ? 0 : Math.max(0, bonusSolvedCount); }
 
     public int getXp() { return xp; }
     public void setXp(int xp) { this.xp = xp; }
