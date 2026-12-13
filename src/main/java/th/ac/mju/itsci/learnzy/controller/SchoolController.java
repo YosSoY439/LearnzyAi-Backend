@@ -1,16 +1,22 @@
 package th.ac.mju.itsci.learnzy.controller;
 
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.server.ResponseStatusException;
+import th.ac.mju.itsci.learnzy.entity.AssignmentSubmission;
 import th.ac.mju.itsci.learnzy.entity.Classroom;
+import th.ac.mju.itsci.learnzy.entity.MaterialLicense;
 import th.ac.mju.itsci.learnzy.entity.StudentActivity;
 import th.ac.mju.itsci.learnzy.entity.StudentGoalItem;
 import th.ac.mju.itsci.learnzy.entity.UserAccount;
+import th.ac.mju.itsci.learnzy.repository.AssignmentSubmissionRepository;
 import th.ac.mju.itsci.learnzy.repository.ClassroomRepository;
+import th.ac.mju.itsci.learnzy.repository.DailyQuotaUsageRepository;
 import th.ac.mju.itsci.learnzy.repository.FaqCacheEntryRepository;
+import th.ac.mju.itsci.learnzy.repository.MaterialLicenseRepository;
 import th.ac.mju.itsci.learnzy.repository.StudentActivityRepository;
 import th.ac.mju.itsci.learnzy.repository.StudentGoalItemRepository;
 import th.ac.mju.itsci.learnzy.repository.StudentMaterialRequestRepository;
@@ -21,8 +27,12 @@ import th.ac.mju.itsci.learnzy.service.AuthService;
 
 import java.time.Instant;
 import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 @RestController
 @RequestMapping("/api/teacher/school")
@@ -36,6 +46,36 @@ public class SchoolController {
     private final StudentGoalItemRepository goalItemRepository;
     private final StudentMaterialRequestRepository materialRequestRepository;
     private final AuthService authService;
+    private final AssignmentSubmissionRepository assignmentSubmissionRepository;
+    private final DailyQuotaUsageRepository dailyQuotaUsageRepository;
+    private final MaterialLicenseRepository materialLicenseRepository;
+
+    @Autowired
+    public SchoolController(ClassroomRepository classroomRepository,
+                            FaqCacheEntryRepository faqCacheRepository,
+                            UserAccountRepository userAccountRepository,
+                            TutorChatMessageRepository chatMessageRepository,
+                            TeacherMessageRepository teacherMessageRepository,
+                            StudentActivityRepository activityRepository,
+                            StudentGoalItemRepository goalItemRepository,
+                            StudentMaterialRequestRepository materialRequestRepository,
+                            AuthService authService,
+                            AssignmentSubmissionRepository assignmentSubmissionRepository,
+                            DailyQuotaUsageRepository dailyQuotaUsageRepository,
+                            MaterialLicenseRepository materialLicenseRepository) {
+        this.classroomRepository = classroomRepository;
+        this.faqCacheRepository = faqCacheRepository;
+        this.userAccountRepository = userAccountRepository;
+        this.chatMessageRepository = chatMessageRepository;
+        this.teacherMessageRepository = teacherMessageRepository;
+        this.activityRepository = activityRepository;
+        this.goalItemRepository = goalItemRepository;
+        this.materialRequestRepository = materialRequestRepository;
+        this.authService = authService;
+        this.assignmentSubmissionRepository = assignmentSubmissionRepository;
+        this.dailyQuotaUsageRepository = dailyQuotaUsageRepository;
+        this.materialLicenseRepository = materialLicenseRepository;
+    }
 
     public SchoolController(ClassroomRepository classroomRepository,
                             FaqCacheEntryRepository faqCacheRepository,
@@ -46,15 +86,9 @@ public class SchoolController {
                             StudentGoalItemRepository goalItemRepository,
                             StudentMaterialRequestRepository materialRequestRepository,
                             AuthService authService) {
-        this.classroomRepository = classroomRepository;
-        this.faqCacheRepository = faqCacheRepository;
-        this.userAccountRepository = userAccountRepository;
-        this.chatMessageRepository = chatMessageRepository;
-        this.teacherMessageRepository = teacherMessageRepository;
-        this.activityRepository = activityRepository;
-        this.goalItemRepository = goalItemRepository;
-        this.materialRequestRepository = materialRequestRepository;
-        this.authService = authService;
+        this(classroomRepository, faqCacheRepository, userAccountRepository, chatMessageRepository,
+                teacherMessageRepository, activityRepository, goalItemRepository,
+                materialRequestRepository, authService, null, null, null);
     }
 
     @GetMapping
@@ -266,19 +300,77 @@ public class SchoolController {
         }
 
         if (targetRoomIds.isEmpty()) {
-            return Map.of(
-                    "classroomCount", 0,
-                    "deletedChatMessages", 0,
-                    "deletedTeacherMessages", 0,
-                    "anonymizedActivities", 0,
-                    "archivedAt", Instant.now().toString(),
-                    "message", "ไม่พบห้องเรียนที่ต้องปิดปีการศึกษา"
-            );
+            Map<String, Object> emptyRes = new LinkedHashMap<>();
+            emptyRes.put("classroomCount", 0);
+            emptyRes.put("deletedChatMessages", 0);
+            emptyRes.put("deletedTeacherMessages", 0);
+            emptyRes.put("anonymizedActivities", 0);
+            emptyRes.put("anonymizedSubmissions", 0);
+            emptyRes.put("deletedQuotaRecords", 0L);
+            emptyRes.put("deactivatedExpiredLicenses", 0);
+            emptyRes.put("archivedAt", Instant.now().toString());
+            emptyRes.put("message", "ไม่พบห้องเรียนที่ต้องปิดปีการศึกษา");
+            return emptyRes;
         }
 
         long deletedChats = chatMessageRepository.deleteByClassroomIdIn(targetRoomIds);
         long deletedTeacherMsgs = teacherMessageRepository.deleteByClassroomIdIn(targetRoomIds);
         materialRequestRepository.deleteByDocumentClassroomIdIn(targetRoomIds);
+
+        long deletedQuotaRecords = dailyQuotaUsageRepository != null
+                ? dailyQuotaUsageRepository.deleteByClassroomIdIn(targetRoomIds)
+                : 0L;
+
+        Set<Long> targetRoomSet = new HashSet<>(targetRoomIds);
+        int anonymizedSubmissions = 0;
+        if (assignmentSubmissionRepository != null) {
+            List<AssignmentSubmission> allSubs = assignmentSubmissionRepository.findAll();
+            List<AssignmentSubmission> modifiedSubs = new ArrayList<>();
+            if (allSubs != null) {
+                for (AssignmentSubmission sub : allSubs) {
+                    if (sub.getClassroomId() != null && targetRoomSet.contains(sub.getClassroomId())) {
+                        if (!"นักเรียนไม่ระบุตัวตน".equals(sub.getStudentName())
+                                || sub.getTextAnswer() != null
+                                || sub.getLinkUrl() != null
+                                || sub.getFileData() != null
+                                || sub.getFileName() != null) {
+                            sub.setStudentName("นักเรียนไม่ระบุตัวตน");
+                            sub.setTextAnswer(null);
+                            sub.setLinkUrl(null);
+                            sub.setFileData(null);
+                            sub.setFileName(null);
+                            sub.setFileMimeType(null);
+                            modifiedSubs.add(sub);
+                            anonymizedSubmissions++;
+                        }
+                    }
+                }
+            }
+            if (!modifiedSubs.isEmpty()) {
+                assignmentSubmissionRepository.saveAll(modifiedSubs);
+            }
+        }
+
+        int deactivatedExpiredLicenses = 0;
+        if (materialLicenseRepository != null) {
+            LocalDateTime now = LocalDateTime.now();
+            List<MaterialLicense> allLicenses = materialLicenseRepository.findAll();
+            List<MaterialLicense> expiredLicenses = new ArrayList<>();
+            if (allLicenses != null) {
+                for (MaterialLicense license : allLicenses) {
+                    boolean matchesScope = classroomId == null
+                            || (license.getTargetClassroomId() != null && targetRoomSet.contains(license.getTargetClassroomId()));
+                    if (matchesScope && license.isActive() && license.isExpiredAt(now)) {
+                        license.setActive(false);
+                        expiredLicenses.add(license);
+                        deactivatedExpiredLicenses++;
+                    }
+                }
+            }
+            if (!expiredLicenses.isEmpty()) {
+                materialLicenseRepository.saveAll(expiredLicenses);
+            }
+        }
 
         int anonymizedCount = 0;
         for (Long rid : targetRoomIds) {
@@ -311,14 +403,17 @@ public class SchoolController {
             }
         }
 
-        return Map.of(
-                "classroomCount", targetRoomIds.size(),
-                "deletedChatMessages", deletedChats,
-                "deletedTeacherMessages", deletedTeacherMsgs,
-                "anonymizedActivities", anonymizedCount,
-                "archivedAt", Instant.now().toString(),
-                "message", "ดำเนินการลบประวัติแชตส่วนตัวและตัดข้อมูลระบุตัวตน (Anonymize) ตามนโยบาย PDPA เรียบร้อยแล้ว"
-        );
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("classroomCount", targetRoomIds.size());
+        result.put("deletedChatMessages", deletedChats);
+        result.put("deletedTeacherMessages", deletedTeacherMsgs);
+        result.put("anonymizedActivities", anonymizedCount);
+        result.put("anonymizedSubmissions", anonymizedSubmissions);
+        result.put("deletedQuotaRecords", deletedQuotaRecords);
+        result.put("deactivatedExpiredLicenses", deactivatedExpiredLicenses);
+        result.put("archivedAt", Instant.now().toString());
+        result.put("message", "ดำเนินการลบประวัติแชตส่วนตัวและตัดข้อมูลระบุตัวตน (Anonymize) ตามนโยบาย PDPA เรียบร้อยแล้ว");
+        return result;
     }
 
     private SchoolConfig toConfig(Classroom room) {

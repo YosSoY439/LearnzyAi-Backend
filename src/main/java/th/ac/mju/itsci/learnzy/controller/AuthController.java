@@ -1,6 +1,7 @@
 package th.ac.mju.itsci.learnzy.controller;
 
 import jakarta.servlet.http.HttpServletRequest;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.transaction.annotation.Transactional;
@@ -9,10 +10,12 @@ import org.springframework.web.server.ResponseStatusException;
 import th.ac.mju.itsci.learnzy.entity.Classroom;
 import th.ac.mju.itsci.learnzy.entity.ClassroomJoinRequest;
 import th.ac.mju.itsci.learnzy.entity.ClassroomStudent;
+import th.ac.mju.itsci.learnzy.entity.ParentStudentLink;
 import th.ac.mju.itsci.learnzy.entity.UserAccount;
 import th.ac.mju.itsci.learnzy.repository.ClassroomJoinRequestRepository;
 import th.ac.mju.itsci.learnzy.repository.ClassroomRepository;
 import th.ac.mju.itsci.learnzy.repository.ClassroomStudentRepository;
+import th.ac.mju.itsci.learnzy.repository.ParentStudentLinkRepository;
 import th.ac.mju.itsci.learnzy.repository.UserAccountRepository;
 import th.ac.mju.itsci.learnzy.service.AuthService;
 import th.ac.mju.itsci.learnzy.service.RateLimitService;
@@ -36,6 +39,24 @@ public class AuthController {
     private final ClassroomStudentRepository classroomStudentRepository;
     private final ClassroomJoinRequestRepository joinRequestRepository;
     private final RateLimitService rateLimitService;
+    private final ParentStudentLinkRepository parentStudentLinkRepository;
+
+    @Autowired
+    public AuthController(AuthService authService,
+                          UserAccountRepository userRepository,
+                          ClassroomRepository classroomRepository,
+                          ClassroomStudentRepository classroomStudentRepository,
+                          ClassroomJoinRequestRepository joinRequestRepository,
+                          RateLimitService rateLimitService,
+                          ParentStudentLinkRepository parentStudentLinkRepository) {
+        this.authService = authService;
+        this.userRepository = userRepository;
+        this.classroomRepository = classroomRepository;
+        this.classroomStudentRepository = classroomStudentRepository;
+        this.joinRequestRepository = joinRequestRepository;
+        this.rateLimitService = rateLimitService;
+        this.parentStudentLinkRepository = parentStudentLinkRepository;
+    }
 
     public AuthController(AuthService authService,
                           UserAccountRepository userRepository,
@@ -43,18 +64,53 @@ public class AuthController {
                           ClassroomStudentRepository classroomStudentRepository,
                           ClassroomJoinRequestRepository joinRequestRepository,
                           RateLimitService rateLimitService) {
-        this.authService = authService;
-        this.userRepository = userRepository;
-        this.classroomRepository = classroomRepository;
-        this.classroomStudentRepository = classroomStudentRepository;
-        this.joinRequestRepository = joinRequestRepository;
-        this.rateLimitService = rateLimitService;
+        this(authService, userRepository, classroomRepository, classroomStudentRepository,
+                joinRequestRepository, rateLimitService, null);
     }
 
     @PostMapping("/register")
     public AuthService.AuthResult register(@RequestBody(required = false) RegisterRequest request) {
         throw new ResponseStatusException(HttpStatus.FORBIDDEN,
                 "ระบบปิดการสมัครสมาชิกด้วยตนเองแล้ว กรุณาติดต่อผู้ดูแลโรงเรียน (Admin) เพื่อเพิ่มบัญชีครูหรือนักเรียน");
+    }
+
+    @PostMapping("/parent/register")
+    @Transactional
+    public AuthService.AuthResult parentRegister(@RequestBody(required = false) ParentRegisterRequest request,
+                                                 HttpServletRequest httpRequest) {
+        rateLimitService.checkRegisterQuota(clientIpOf(httpRequest));
+        if (request == null) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "กรุณากรอกข้อมูลให้ครบถ้วน");
+        }
+        if (!Boolean.TRUE.equals(request.pdpaConsent())) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST,
+                    "กรุณายอมรับข้อตกลงความเป็นส่วนตัวตาม พ.ร.บ. PDPA ก่อนสมัครใช้งาน");
+        }
+        String cleanCode = request.inviteCode() == null ? "" : request.inviteCode().trim().toUpperCase();
+        if (cleanCode.isBlank()) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "กรุณากรอกรหัสเชิญผู้ปกครอง (LZP-XXXXXX)");
+        }
+        if (parentStudentLinkRepository == null) {
+            throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "ระบบเชื่อมบัญชีผู้ปกครองยังไม่พร้อมใช้งาน");
+        }
+        ParentStudentLink link = parentStudentLinkRepository.findByInviteCodeIgnoreCase(cleanCode)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "ไม่พบรหัสเชิญผู้ปกครองนี้ในระบบ"));
+        if (link.getParentUserId() != null) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST,
+                    "รหัสเชิญนี้ถูกใช้งานแล้ว กรุณาขอรหัสใหม่จากนักเรียน");
+        }
+        AuthService.AuthResult auth = authService.register(
+                request.username(), request.password(), request.displayName(),
+                "PARENT", "", "", "");
+        link.setParentUserId(auth.user().id());
+        link.setPdpaConsentAccepted(true);
+        link.setLinkedAt(LocalDateTime.now());
+        parentStudentLinkRepository.save(link);
+        return auth;
+    }
+
+    public AuthService.AuthResult parentRegister(ParentRegisterRequest request) {
+        return parentRegister(request, null);
     }
 
     @PostMapping("/login")
@@ -262,6 +318,8 @@ public class AuthController {
 
     public record RegisterRequest(String username, String password, String displayName,
                                   String role, String gradeLevel, String interests, String schoolName) {}
+    public record ParentRegisterRequest(String username, String password, String displayName,
+                                        String inviteCode, Boolean pdpaConsent) {}
     public record LoginRequest(String username, String password) {}
     public record StudentEnterRequest(Long studentId, String studentCode) {}
     public record StudentCodeLoginRequest(String studentCode) {}

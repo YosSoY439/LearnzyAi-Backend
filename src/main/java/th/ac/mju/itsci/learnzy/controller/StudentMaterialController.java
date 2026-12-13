@@ -1,5 +1,6 @@
 package th.ac.mju.itsci.learnzy.controller;
 
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.ContentDisposition;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
@@ -24,6 +25,7 @@ import th.ac.mju.itsci.learnzy.repository.ClassroomStudentRepository;
 import th.ac.mju.itsci.learnzy.repository.CourseDocumentRepository;
 import th.ac.mju.itsci.learnzy.repository.StudentMaterialRequestRepository;
 import th.ac.mju.itsci.learnzy.service.AuthService;
+import th.ac.mju.itsci.learnzy.service.PdfWatermarkUtil;
 
 import java.nio.charset.StandardCharsets;
 import java.util.List;
@@ -36,17 +38,29 @@ public class StudentMaterialController {
     private final ClassroomRepository classroomRepository;
     private final ClassroomStudentRepository classroomStudentRepository;
     private final AuthService authService;
+    private final PdfWatermarkUtil pdfWatermarkUtil;
+
+    @Autowired
+    public StudentMaterialController(CourseDocumentRepository documentRepository,
+                                     StudentMaterialRequestRepository requestRepository,
+                                     ClassroomRepository classroomRepository,
+                                     ClassroomStudentRepository classroomStudentRepository,
+                                     AuthService authService,
+                                     PdfWatermarkUtil pdfWatermarkUtil) {
+        this.documentRepository = documentRepository;
+        this.requestRepository = requestRepository;
+        this.classroomRepository = classroomRepository;
+        this.classroomStudentRepository = classroomStudentRepository;
+        this.authService = authService;
+        this.pdfWatermarkUtil = pdfWatermarkUtil;
+    }
 
     public StudentMaterialController(CourseDocumentRepository documentRepository,
                                      StudentMaterialRequestRepository requestRepository,
                                      ClassroomRepository classroomRepository,
                                      ClassroomStudentRepository classroomStudentRepository,
                                      AuthService authService) {
-        this.documentRepository = documentRepository;
-        this.requestRepository = requestRepository;
-        this.classroomRepository = classroomRepository;
-        this.classroomStudentRepository = classroomStudentRepository;
-        this.authService = authService;
+        this(documentRepository, requestRepository, classroomRepository, classroomStudentRepository, authService, null);
     }
 
     @GetMapping
@@ -89,13 +103,20 @@ public class StudentMaterialController {
         CourseDocument document = documentRepository.findWithClassroomById(documentId)
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "ไม่พบเอกสาร"));
         verifyRoomMembership(user, document.getClassroom());
+        byte[] pdfBytes = document.getFileData();
+        if (pdfWatermarkUtil != null && pdfBytes != null && pdfBytes.length > 0) {
+            String label = "UID-" + user.getId()
+                    + (user.getUsername() != null && !user.getUsername().isBlank() ? " " + user.getUsername() : "")
+                    + " Room-" + document.getClassroom().getId();
+            pdfBytes = PdfWatermarkUtil.stampWatermark(pdfBytes, label);
+        }
         return ResponseEntity.ok()
                 .contentType(MediaType.APPLICATION_PDF)
-                .header(HttpHeaders.CACHE_CONTROL, "private, max-age=3600")
+                .header(HttpHeaders.CACHE_CONTROL, "no-store, private")
                 .header(HttpHeaders.CONTENT_DISPOSITION, ContentDisposition.inline()
                         .filename(document.getFileName(), StandardCharsets.UTF_8).build().toString())
                 .header("X-Content-Type-Options", "nosniff")
-                .body(document.getFileData());
+                .body(pdfBytes);
     }
 
     private CourseDocumentRepository.DocumentAccessMeta requireVisibleDocumentMeta(

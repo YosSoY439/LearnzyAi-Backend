@@ -1,6 +1,7 @@
 package th.ac.mju.itsci.learnzy.controller;
 
 import jakarta.annotation.PreDestroy;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.transaction.annotation.Transactional;
@@ -100,12 +101,47 @@ public class ChatbotController {
     private final RateLimitService rateLimitService;
     private final AuthService authService;
     private final ObjectMapper objectMapper;
+    private final DailyQuotaService dailyQuotaService;
     private final ExecutorService streamExecutor = Executors.newVirtualThreadPerTaskExecutor();
     private final ConcurrentHashMap<Long, float[]> parsedEmbeddingCache = new ConcurrentHashMap<>();
 
     @PreDestroy
     void shutdownStreamExecutor() {
         streamExecutor.shutdownNow();
+    }
+
+    @Autowired
+    public ChatbotController(
+            ClassroomRepository classroomRepository,
+            ClassroomStudentRepository classroomStudentRepository,
+            CourseMaterialRepository materialRepository,
+            GeminiService geminiService,
+            MaterialIngestionService materialIngestionService,
+            AiPersonaRepository personaRepository,
+            FaqCacheEntryRepository faqCacheRepository,
+            TutorChatMessageRepository chatMessageRepository,
+            StudentActivityRepository activityRepository,
+            StudentGoalItemRepository goalItemRepository,
+            BehaviorRiskService behaviorRiskService,
+            RateLimitService rateLimitService,
+            AuthService authService,
+            ObjectMapper objectMapper,
+            DailyQuotaService dailyQuotaService) {
+        this.classroomRepository = classroomRepository;
+        this.classroomStudentRepository = classroomStudentRepository;
+        this.materialRepository = materialRepository;
+        this.geminiService = geminiService;
+        this.materialIngestionService = materialIngestionService;
+        this.personaRepository = personaRepository;
+        this.faqCacheRepository = faqCacheRepository;
+        this.chatMessageRepository = chatMessageRepository;
+        this.activityRepository = activityRepository;
+        this.goalItemRepository = goalItemRepository;
+        this.behaviorRiskService = behaviorRiskService;
+        this.rateLimitService = rateLimitService;
+        this.authService = authService;
+        this.objectMapper = objectMapper;
+        this.dailyQuotaService = dailyQuotaService;
     }
 
     public ChatbotController(
@@ -123,20 +159,10 @@ public class ChatbotController {
             RateLimitService rateLimitService,
             AuthService authService,
             ObjectMapper objectMapper) {
-        this.classroomRepository = classroomRepository;
-        this.classroomStudentRepository = classroomStudentRepository;
-        this.materialRepository = materialRepository;
-        this.geminiService = geminiService;
-        this.materialIngestionService = materialIngestionService;
-        this.personaRepository = personaRepository;
-        this.faqCacheRepository = faqCacheRepository;
-        this.chatMessageRepository = chatMessageRepository;
-        this.activityRepository = activityRepository;
-        this.goalItemRepository = goalItemRepository;
-        this.behaviorRiskService = behaviorRiskService;
-        this.rateLimitService = rateLimitService;
-        this.authService = authService;
-        this.objectMapper = objectMapper;
+        this(classroomRepository, classroomStudentRepository, materialRepository, geminiService,
+                materialIngestionService, personaRepository, faqCacheRepository, chatMessageRepository,
+                activityRepository, goalItemRepository, behaviorRiskService, rateLimitService,
+                authService, objectMapper, null);
     }
 
     @GetMapping("/config")
@@ -178,6 +204,10 @@ public class ChatbotController {
                 : "";
         String fallbackAvatar = classroom.getTeacherAvatarData() == null ? "" : classroom.getTeacherAvatarData();
         config.put("teacherPhotoData", ownerAvatar != null && !ownerAvatar.isBlank() ? ownerAvatar : fallbackAvatar);
+        if (dailyQuotaService != null && classroom.getId() != null && user.getId() != null) {
+            config.put("quotaStatus", dailyQuotaService.getStudentQuotaStatus(
+                    classroom.getId(), user.getId(), user.getDisplayName()));
+        }
         return config;
     }
 
@@ -284,6 +314,10 @@ public class ChatbotController {
         UserAccount user = authService.requireUser(authHeader, "STUDENT", "TEACHER", "ADMIN");
         PreparedChat prepared = prepareChat(user, request);
 
+        if (prepared.reviewModeReply() != null) {
+            return buildReviewModeResponse(prepared);
+        }
+
         if (prepared.cachedFaqReply() != null) {
             return finalizeAndPersistTurn(prepared, prepared.cachedFaqReply(), "FAQ_CACHE", false, true);
         }
@@ -331,6 +365,22 @@ public class ChatbotController {
                 }
                 // รัน prepareChat (embedding/PDF refresh/DB lookup) บน virtual thread เพื่อให้ SSE connected ตอบกลับทันที
                 PreparedChat prepared = prepareChat(user, request);
+                if (prepared.reviewModeReply() != null) {
+                    Map<String, Object> reviewResult = buildReviewModeResponse(prepared);
+                    String reviewReply = String.valueOf(reviewResult.get("reply"));
+                    if (closed.compareAndSet(false, true)) {
+                        emitterLock.lock();
+                        try {
+                            emitter.send(SseEmitter.event().name("chunk").data(Map.of("text", reviewReply)));
+                            emitter.send(SseEmitter.event().name("meta").data(reviewResult));
+                            emitter.send(SseEmitter.event().name("done").data("[DONE]"));
+                            emitter.complete();
+                        } finally {
+                            emitterLock.unlock();
+                        }
+                    }
+                    return;
+                }
                 if (prepared.cachedFaqReply() != null) {
                     Map<String, Object> result = finalizeAndPersistTurn(
                             prepared, prepared.cachedFaqReply(), "FAQ_CACHE", false, true);
@@ -580,6 +630,26 @@ public class ChatbotController {
         int bossRound = request.bossRound() == null ? 0 : Math.max(0, Math.min(3, request.bossRound()));
         int comboStreak = request.comboStreak() == null ? 0 : Math.max(0, Math.min(20, request.comboStreak()));
 
+        if (dailyQuotaService != null && "STUDENT".equalsIgnoreCase(user.getRole())
+                && classroom != null && classroom.getId() != null && user.getId() != null) {
+            DailyQuotaService.QuotaStatusView quotaStatus = dailyQuotaService.getStudentQuotaStatus(
+                    classroom.getId(), user.getId(), studentName);
+            if (quotaStatus.reviewModeOnly()) {
+                String reviewReply = buildReviewModeReply(classroom, availableMaterials);
+                return new PreparedChat(
+                        user, classroom, subject, scaffoldingLevel, personaKey,
+                        studentName, studentGrade, latestUserText, hasImage,
+                        Boolean.TRUE.equals(request.pastedThisTurn()), false, false, turnTabSwitches,
+                        learningMode, comboStreak,
+                        risk, false, null, null, "", List.of(), List.of(),
+                        reviewReply, quotaStatus);
+            }
+            if ("BONUS".equals(learningMode) && quotaStatus.bonusLockedByReserve()) {
+                throw new ResponseStatusException(HttpStatus.TOO_MANY_REQUESTS,
+                        "โควตา AI ประจำวันถึง 85% แล้ว ระบบสงวนโควตา 15% สุดท้ายไว้สำหรับงานหลักก่อนโจทย์ Bonus (สามารถขอโควตาเสริมจากครูได้)");
+            }
+        }
+
         StudentGoalItem studentGoalItem = (classroom != null && classroom.getId() != null)
                 ? findStudentGoalItem(user != null ? user.getId() : null, studentName, classroom.getId()).orElse(null)
                 : null;
@@ -646,7 +716,8 @@ public class ChatbotController {
                         studentName, studentGrade, latestUserText, hasImage,
                         Boolean.TRUE.equals(request.pastedThisTurn()), quickQuizAnswer, explicitDocQuery, turnTabSwitches,
                         learningMode, comboStreak,
-                        risk, faqEligible, faqHash, cachedFaqReply, "", List.of(), List.of());
+                        risk, faqEligible, faqHash, cachedFaqReply, "", List.of(), List.of(),
+                        null, null);
             }
         }
 
@@ -964,7 +1035,8 @@ public class ChatbotController {
                 Boolean.TRUE.equals(request.pastedThisTurn()), quickQuizAnswer, explicitDocQuery, turnTabSwitches,
                 learningMode, comboStreak,
                 risk, faqEligible, faqHash, cachedFaqReply, systemPrompt, contents,
-                explicitDocQuery ? buildReferencedSources(referenceMaterials) : List.of());
+                explicitDocQuery ? buildReferencedSources(referenceMaterials) : List.of(),
+                null, null);
     }
 
     private Map<String, Object> finalizeAndPersistTurn(PreparedChat prepared, String rawReply,
@@ -1205,7 +1277,63 @@ public class ChatbotController {
         result.put("faqCached", faqCached);
         result.put("referencedSources", filterReferencedSources(
                 prepared.referencedSources(), cleanReply, prepared.latestUserText(), prepared.explicitDocQuery()));
+        if (dailyQuotaService != null && prepared.user() != null
+                && "STUDENT".equalsIgnoreCase(prepared.user().getRole())
+                && roomId != null && studentId != null) {
+            DailyQuotaService.QuotaStatusView updatedQuota = dailyQuotaService.recordUsage(
+                    roomId, studentId, prepared.studentName(), "BONUS".equals(prepared.learningMode()));
+            if (updatedQuota != null) {
+                result.put("quotaStatus", updatedQuota);
+            }
+        }
         return result;
+    }
+
+    private Map<String, Object> buildReviewModeResponse(PreparedChat prepared) {
+        Map<String, Object> result = new HashMap<>();
+        result.put("reply", prepared.reviewModeReply());
+        result.put("subjectName", prepared.subject());
+        result.put("scaffoldingLevel", prepared.scaffoldingLevel());
+        result.put("routingTier", "REVIEW_MODE");
+        result.put("contextCached", false);
+        result.put("faqCached", false);
+        result.put("reviewModeTriggered", true);
+        result.put("quotaStatus", prepared.quotaStatus());
+        result.put("suggestedActions", List.of());
+        result.put("suggestedQuestions", List.of());
+        return result;
+    }
+
+    private String buildReviewModeReply(Classroom classroom, List<CourseMaterial> materials) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("โควตาการใช้งานพี่ LZ ประจำวันครบ 100% แล้วครับ ตอนนี้ระบบเข้าสู่ **โหมดทบทวน (Review Mode)** โดยไม่เรียกใช้ AI เพิ่มเติม\n\n");
+        sb.append("**สรุปหัวข้อ/คำใบ้จากสไลด์และบทเรียนของครูสำหรับทบทวนด้วยตนเอง:**\n");
+        int listed = 0;
+        if (materials != null) {
+            for (CourseMaterial m : materials) {
+                if (listed >= 5) break;
+                String chunk = m.getContentChunk() == null ? "" : m.getContentChunk().replaceAll("\\s+", " ").trim();
+                if (chunk.isBlank()) continue;
+                String snippet = chunk.length() > 140 ? chunk.substring(0, 140) + "…" : chunk;
+                String fileName = m.getFileName() == null || m.getFileName().isBlank() ? "สไลด์บทเรียน" : m.getFileName();
+                sb.append("- **").append(fileName).append(" (หน้า ").append(m.getPageNumber()).append("):** ")
+                        .append(snippet).append("\n");
+                listed++;
+            }
+        }
+        if (listed == 0) {
+            String lessonScope = classroom != null && classroom.getLessonScope() != null && !classroom.getLessonScope().isBlank()
+                    ? classroom.getLessonScope().trim()
+                    : (classroom != null ? classroom.getSubjectName() : "บทเรียนในห้องเรียน");
+            sb.append("- **ขอบเขตบทเรียน:** ").append(lessonScope).append("\n");
+            if (classroom != null && classroom.getCoreProblemSet() != null && !classroom.getCoreProblemSet().isBlank()) {
+                String coreSnippet = classroom.getCoreProblemSet().replaceAll("\\s+", " ").trim();
+                if (coreSnippet.length() > 160) coreSnippet = coreSnippet.substring(0, 160) + "…";
+                sb.append("- **โจทย์ฝึกหัดประจำบท:** ").append(coreSnippet).append("\n");
+            }
+        }
+        sb.append("\n- **งานที่ได้รับมอบหมาย (Assignments)** ยังเปิดให้เปิดดูคำสั่งและส่งงานได้ตามปกติครับ");
+        return sb.toString();
     }
 
     private StudentActivity resolveOrCreateActivity(Long studentId, String studentName, String gradeLevel, Long classroomId) {
@@ -2624,7 +2752,9 @@ public class ChatbotController {
             BehaviorRiskService.RiskAssessment risk,
             boolean faqEligible, String faqHash, String cachedFaqReply,
             String systemPrompt, List<Object> contents,
-            List<Map<String, Object>> referencedSources) {}
+            List<Map<String, Object>> referencedSources,
+            String reviewModeReply,
+            DailyQuotaService.QuotaStatusView quotaStatus) {}
 
     public record ChatRequest(
             List<ChatTurn> messages,

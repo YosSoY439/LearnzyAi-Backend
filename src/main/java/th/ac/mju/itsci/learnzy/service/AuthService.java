@@ -34,7 +34,7 @@ public class AuthService {
     private static final int PBKDF2_ITERATIONS = 65_536;
     private static final int PBKDF2_KEY_BITS = 256;
     private static final long TOKEN_TTL_SECONDS = 7 * 24 * 3600L;
-    private static final Set<String> VALID_ROLES = Set.of("STUDENT", "TEACHER", "ADMIN");
+    private static final Set<String> VALID_ROLES = Set.of("STUDENT", "TEACHER", "ADMIN", "PARENT");
 
     private final UserAccountRepository userRepository;
     private final ObjectMapper objectMapper;
@@ -123,7 +123,7 @@ public class AuthService {
         }
         String cleanRole = role == null ? "STUDENT" : role.trim().toUpperCase();
         if (!VALID_ROLES.contains(cleanRole)) {
-            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "บทบาทต้องเป็น STUDENT, TEACHER หรือ ADMIN");
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "บทบาทต้องเป็น STUDENT, TEACHER, ADMIN หรือ PARENT");
         }
         if (userRepository.existsByUsername(cleanUsername)) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "ชื่อผู้ใช้นี้ถูกใช้งานแล้ว");
