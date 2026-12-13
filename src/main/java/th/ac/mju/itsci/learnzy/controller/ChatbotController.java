@@ -219,7 +219,12 @@ public class ChatbotController {
         UserAccount user = authService.requireUser(authHeader, "STUDENT", "TEACHER", "ADMIN");
         if ("STUDENT".equalsIgnoreCase(user.getRole())) {
             if (classroomId == null || !classroomStudentRepository.existsByClassroomIdAndStudentId(classroomId, user.getId())) {
-                return Map.of("messages", List.of(), "progressByTopic", Map.of(), "activity", Map.of(), "otherRoomsMasteredCount", 0);
+                return Map.of(
+                        "messages", List.of(),
+                        "progressByTopic", Map.of(),
+                        "activity", Map.of(),
+                        "otherRoomsMasteredCount", 0,
+                        "otherRoomsMasteredMedals", List.of());
             }
         }
         Classroom classroom = requireAuthorizedClassroom(user, classroomId);
@@ -276,16 +281,45 @@ public class ChatbotController {
             activitySnapshot.put("riskScore", act.getRiskScore());
         }
         int otherRoomsMasteredCount = 0;
+        List<Map<String, String>> otherRoomsMasteredMedals = new ArrayList<>();
         if ("STUDENT".equalsIgnoreCase(user.getRole()) && user.getId() != null) {
             List<StudentActivity> allRoomsActs = activityRepository.findByStudentId(user.getId());
-            if (allRoomsActs != null) {
+            if (allRoomsActs != null && !allRoomsActs.isEmpty()) {
+                List<StudentActivity> otherActsWithMastered = new ArrayList<>();
+                Set<Long> otherRoomIds = new LinkedHashSet<>();
                 for (StudentActivity other : allRoomsActs) {
                     if (other == null || other.getClassroomId() == null || roomId.equals(other.getClassroomId())) continue;
                     Map<String, Integer> otherProgress = parseProgress(other.getProgressByTopicJson());
-                    otherRoomsMasteredCount += (int) otherProgress.values().stream()
-                            .filter(Objects::nonNull)
-                            .filter(v -> v >= 100)
-                            .count();
+                    boolean hasMastered = otherProgress.values().stream().anyMatch(v -> v != null && v >= 100);
+                    if (hasMastered) {
+                        otherActsWithMastered.add(other);
+                        otherRoomIds.add(other.getClassroomId());
+                    }
+                }
+                Map<Long, String> roomSubjectNames = new HashMap<>();
+                if (!otherRoomIds.isEmpty()) {
+                    for (Classroom otherRoom : classroomRepository.findAllById(otherRoomIds)) {
+                        if (otherRoom != null && otherRoom.getId() != null && otherRoom.getSubjectName() != null) {
+                            roomSubjectNames.put(otherRoom.getId(), otherRoom.getSubjectName().trim());
+                        }
+                    }
+                }
+                for (StudentActivity other : otherActsWithMastered) {
+                    String otherSubject = roomSubjectNames.getOrDefault(other.getClassroomId(), "รายวิชาอื่น");
+                    Map<String, Integer> otherProgress = parseProgress(other.getProgressByTopicJson());
+                    for (Map.Entry<String, Integer> entry : otherProgress.entrySet()) {
+                        if (entry.getValue() == null || entry.getValue() < 100) continue;
+                        otherRoomsMasteredCount++;
+                        String rawKey = entry.getKey() == null ? "" : entry.getKey().trim();
+                        String label = "general-subject".equals(rawKey)
+                                ? otherSubject
+                                : rawKey.startsWith("lesson-") ? rawKey.substring(7).replace('-', ' ') : rawKey;
+                        if (label.isBlank()) label = otherSubject;
+                        otherRoomsMasteredMedals.add(Map.of(
+                                "key", other.getClassroomId() + ":" + rawKey,
+                                "label", label,
+                                "subjectName", otherSubject));
+                    }
                 }
             }
         }
@@ -293,7 +327,8 @@ public class ChatbotController {
                 "messages", messages,
                 "progressByTopic", serverProgress,
                 "activity", activitySnapshot,
-                "otherRoomsMasteredCount", otherRoomsMasteredCount);
+                "otherRoomsMasteredCount", otherRoomsMasteredCount,
+                "otherRoomsMasteredMedals", otherRoomsMasteredMedals);
     }
 
     @DeleteMapping("/history")

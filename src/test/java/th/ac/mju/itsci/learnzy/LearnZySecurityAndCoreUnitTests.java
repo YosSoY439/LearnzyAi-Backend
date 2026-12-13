@@ -1772,6 +1772,10 @@ class LearnZySecurityAndCoreUnitTests {
         when(activityRepo.findByStudentId(80L)).thenReturn(List.of(currentRoomAct, otherRoomAct));
         Map<String, Object> history = chatbot.getChatHistory("Bearer stu80", 90L);
         assertEquals(2, history.get("otherRoomsMasteredCount"));
+        @SuppressWarnings("unchecked")
+        List<Map<String, String>> otherMedals = (List<Map<String, String>>) history.get("otherRoomsMasteredMedals");
+        assertNotNull(otherMedals);
+        assertEquals(2, otherMedals.size());
     }
 
     private static UserAccount user(Long id, String role, String school) {
