@@ -76,6 +76,17 @@ public final class MathTextSanitizer {
     }
 
     private static final Pattern CODE_SPAN_PATTERN = Pattern.compile("(```[\\s\\S]*?```|`[^`\\n]+`)");
+    private static final Pattern HTML_BR_PATTERN = Pattern.compile("(?i)<br\\s*/?>");
+    private static final Pattern HTML_STRONG_PATTERN = Pattern.compile("(?is)<(?:strong|b)(?:\\s[^>]*)?>(.*?)</(?:strong|b)>");
+    private static final Pattern HTML_EM_PATTERN = Pattern.compile("(?is)<(?:em|i)(?:\\s[^>]*)?>(.*?)</(?:em|i)>");
+    private static final Pattern HTML_CODE_PATTERN = Pattern.compile("(?is)<code(?:\\s[^>]*)?>(.*?)</code>");
+    private static final Pattern HTML_LI_OPEN_PATTERN = Pattern.compile("(?i)<li(?:\\s[^>]*)?>");
+    private static final Pattern HTML_LI_CLOSE_PATTERN = Pattern.compile("(?i)</li>");
+    private static final Pattern HTML_BLOCK_TAG_PATTERN = Pattern.compile(
+            "(?i)</?(?:div|p|section|article|blockquote|aside|header|footer|ul|ol|h[1-6]|hr)(?:\\s[^>]*)?/?>");
+    private static final Pattern HTML_INLINE_TAG_PATTERN = Pattern.compile(
+            "(?i)</?(?:span|u|mark|small|font|sub|sup|center|a|strong|b|em|i)(?:\\s[^>]*)?>");
+    private static final Pattern EXCESS_NEWLINES_PATTERN = Pattern.compile("\\n{3,}");
     private static final Pattern BLOCK_DOLLAR_PATTERN = Pattern.compile("\\$\\$([^$]+)\\$\\$");
     private static final Pattern INLINE_DOLLAR_PATTERN = Pattern.compile("\\$(?!\\s*\\d+(?:[.,]\\d+)?(?:[\\s,.;:!?)]|บาท|$))([^$\\n]+)\\$");
     private static final Pattern LATEX_DELIM_PATTERN = Pattern.compile("\\\\[()\\[\\]]");
@@ -133,7 +144,8 @@ public final class MathTextSanitizer {
     }
 
     private static String sanitizeProse(String segment) {
-        String out = BLOCK_DOLLAR_PATTERN.matcher(segment).replaceAll("$1");
+        String out = stripHtmlTags(segment);
+        out = BLOCK_DOLLAR_PATTERN.matcher(out).replaceAll("$1");
         out = INLINE_DOLLAR_PATTERN.matcher(out).replaceAll("$1");
         out = LATEX_DELIM_PATTERN.matcher(out).replaceAll("");
         out = LATEX_SIZING_PATTERN.matcher(out).replaceAll("");
@@ -168,6 +180,21 @@ public final class MathTextSanitizer {
         out = SIGMA_VAR_PATTERN.matcher(out).replaceAll("Σ");
         out = DELTA_VAR_PATTERN.matcher(out).replaceAll("Δ$1");
         return out;
+    }
+
+    private static String stripHtmlTags(String text) {
+        if (text == null || !text.contains("<")) {
+            return text == null ? "" : text;
+        }
+        String out = HTML_BR_PATTERN.matcher(text).replaceAll("\n");
+        out = HTML_STRONG_PATTERN.matcher(out).replaceAll("**$1**");
+        out = HTML_EM_PATTERN.matcher(out).replaceAll("$1");
+        out = HTML_CODE_PATTERN.matcher(out).replaceAll("`$1`");
+        out = HTML_LI_OPEN_PATTERN.matcher(out).replaceAll("\n- ");
+        out = HTML_LI_CLOSE_PATTERN.matcher(out).replaceAll("");
+        out = HTML_BLOCK_TAG_PATTERN.matcher(out).replaceAll("\n");
+        out = HTML_INLINE_TAG_PATTERN.matcher(out).replaceAll("");
+        return EXCESS_NEWLINES_PATTERN.matcher(out).replaceAll("\n\n");
     }
 
     private static String replaceNthRoots(String text) {

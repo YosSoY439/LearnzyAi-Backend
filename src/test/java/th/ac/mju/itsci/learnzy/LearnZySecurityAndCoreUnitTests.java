@@ -175,6 +175,24 @@ class LearnZySecurityAndCoreUnitTests {
         assertEquals("fₘₐₓ, F_drag และ ω₀", MathTextSanitizer.sanitize("f_{max}, F_{drag} และ ω_0"));
     }
 
+    @Test
+    void mathTextSanitizerStripsRawHtmlInProseWhilePreservingCodeAndInequalities() {
+        String leakedHtml = "<div style=\"background: #f0f7ff; border-left: 4px solid #3182ce;\">\n"
+                + "💡 <strong>คำใบ้:</strong> ก่อนจะคำนวณส่วนลดได้\n"
+                + "</div>";
+        String cleaned = MathTextSanitizer.sanitize(leakedHtml).trim();
+        assertFalse(cleaned.contains("<div"));
+        assertFalse(cleaned.contains("</div>"));
+        assertFalse(cleaned.contains("<strong>"));
+        assertTrue(cleaned.contains("💡 **คำใบ้:** ก่อนจะคำนวณส่วนลดได้"));
+
+        String withCodeAndMath = "ถ้า x < 5 และ y > 3 ใช้แท็ก `<div>` หรือ\n```html\n<div class=\"box\"><strong>Hi</strong></div>\n```";
+        String preserved = MathTextSanitizer.sanitize(withCodeAndMath);
+        assertTrue(preserved.contains("x < 5 และ y > 3"));
+        assertTrue(preserved.contains("`<div>`"));
+        assertTrue(preserved.contains("<div class=\"box\"><strong>Hi</strong></div>"));
+    }
+
     // --- 3. MaterialIngestionService ---
 
     @Test
