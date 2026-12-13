@@ -1,5 +1,7 @@
 package th.ac.mju.itsci.learnzy.controller;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
@@ -29,6 +31,8 @@ import java.util.regex.Pattern;
 
 @RestController
 public class StudentGoalItemController {
+
+    private static final Logger log = LoggerFactory.getLogger(StudentGoalItemController.class);
 
     private static final Set<String> VALID_THEMES = Set.of("rocket", "crystal", "robot", "tree");
     private static final int[] STAGE_THRESHOLDS = {0, 50, 120, 220, 350};
@@ -175,7 +179,6 @@ public class StudentGoalItemController {
     }
 
     @PostMapping("/api/student/goal-item/persona-chat")
-    @Transactional(readOnly = true)
     public PersonaChatResponse personaChat(
             @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authHeader,
             @RequestBody(required = false) PersonaChatRequest request) {
@@ -206,8 +209,8 @@ public class StudentGoalItemController {
 
         String subjectName = classroom.getSubjectName() == null || classroom.getSubjectName().isBlank()
                 ? "รายวิชา" : classroom.getSubjectName().trim();
-        String effectiveName = resolveName(null, user);
-        StudentGoalItem existing = findExisting(user.getId(), effectiveName, request.classroomId()).orElse(null);
+        boolean reset = Boolean.TRUE.equals(request.reset());
+        StudentGoalItem existing = reset ? null : findExisting(user.getId(), resolveName(null, user), request.classroomId()).orElse(null);
         String existingCareer = existing == null ? "" : sanitizePersonaText(existing.getDreamCareer(), MAX_DREAM_CAREER_LEN);
         String existingStyle = existing == null ? "" : sanitizePersonaText(existing.getLearningStyle(), MAX_LEARNING_STYLE_LEN);
         String existingSummary = existing == null ? "" : sanitizePersonaText(existing.getPersonaSummary(), MAX_PERSONA_SUMMARY_LEN);
@@ -227,19 +230,25 @@ public class StudentGoalItemController {
                         """;
                 StringBuilder transcript = new StringBuilder();
                 for (PersonaChatTurn turn : cleanedTurns) {
-                    transcript.append(turn.role()).append(": ").append(turn.content()).append('\n');
+                    String content = "user".equals(turn.role())
+                            ? ChatbotController.scrubOutboundPii(turn.content())
+                            : turn.content();
+                    transcript.append(turn.role()).append(": ").append(content).append('\n');
                 }
                 String userPrompt = "รายวิชา: " + subjectName
                         + "\nจำนวนรอบที่นักเรียนตอบแล้ว: " + userTurnCount
                         + "\nข้อมูลเดิม -> dreamCareer=\"" + existingCareer + "\", learningStyle=\"" + existingStyle
                         + "\", personaSummary=\"" + existingSummary + "\"\n<transcript>\n" + transcript + "</transcript>";
-                String raw = geminiService.askShortPrompt(systemPrompt, userPrompt, 560);
+                String raw = geminiService.askShortPrompt(systemPrompt, userPrompt, 900);
                 PersonaChatResponse parsed = parsePersonaJson(raw, existingCareer, existingStyle, existingSummary, userTurnCount);
                 if (parsed != null) {
                     return parsed;
                 }
-            } catch (Exception ignored) {
-                // Fall back to deterministic Thai extractor below
+                log.warn("StudentGoalItemController.personaChat: parsePersonaJson returned null (classroomId={}, userTurnCount={})",
+                        request.classroomId(), userTurnCount);
+            } catch (Exception ex) {
+                log.warn("StudentGoalItemController.personaChat: Gemini askShortPrompt failed, falling back (classroomId={})",
+                        request.classroomId(), ex);
             }
         }
         return buildFallbackPersonaResponse(cleanedTurns, subjectName, existingCareer, existingStyle, existingSummary);
@@ -424,8 +433,8 @@ public class StudentGoalItemController {
             int step = Math.max(1, Math.min(TOTAL_PERSONA_STEPS, node.path("step").asInt(
                     career.isBlank() ? 1 : (style.isBlank() && traits.isEmpty() ? 2 : 3))));
             boolean ready = node.path("readyToSave").asBoolean(false)
-                    || ((!career.isBlank() || (!traits.isEmpty() && !style.isBlank()))
-                    && (!style.isBlank() || !traits.isEmpty() || userTurnCount >= 3));
+                    || userTurnCount >= TOTAL_PERSONA_STEPS
+                    || (!career.isBlank() && !style.isBlank());
             if (suggestedReplies.isEmpty() && !ready) {
                 suggestedReplies = defaultStudentSuggestionsForStep(step);
             }
@@ -441,16 +450,17 @@ public class StudentGoalItemController {
         String career = existingCareer;
         String style = existingStyle;
         java.util.LinkedHashSet<String> traitSet = new java.util.LinkedHashSet<>();
-        int userTurnCount = 0;
+        java.util.ArrayList<String> userAnswers = new java.util.ArrayList<>();
         for (PersonaChatTurn turn : turns) {
             if (!"user".equals(turn.role())) continue;
-            userTurnCount++;
+            if (!turn.content().isBlank()) userAnswers.add(turn.content());
             String extractedCareer = extractCareerCue(turn.content());
             if (!extractedCareer.isBlank()) career = extractedCareer;
             String extractedStyle = extractStyleCue(turn.content());
             if (!extractedStyle.isBlank()) style = extractedStyle;
             extractTraitCues(turn.content(), traitSet);
         }
+        int userTurnCount = userAnswers.size();
         career = sanitizePersonaText(career, MAX_DREAM_CAREER_LEN);
         style = sanitizePersonaText(style, MAX_LEARNING_STYLE_LEN);
         List<String> traits = traitSet.stream().limit(4).toList();
@@ -459,52 +469,69 @@ public class StudentGoalItemController {
             summary = existingSummary;
         }
 
-        boolean skippedCareer = turns.stream()
-                .filter(t -> "user".equals(t.role()))
-                .anyMatch(t -> {
-                    String c = t.content().toLowerCase();
-                    return c.contains("อยากเก่งวิชานี้") || c.contains("เน้นวิชานี้") || c.contains("ข้าม");
-                });
+        boolean skippedCareer = userAnswers.stream().anyMatch(ans -> {
+            String c = ans.toLowerCase();
+            return c.contains("อยากเก่งวิชานี้") || c.contains("เน้นวิชานี้") || c.contains("ข้าม");
+        });
+        String latestUserTurn = userAnswers.isEmpty() ? "" : userAnswers.get(userAnswers.size() - 1);
         int step;
         boolean readyToSave;
         String reply;
         List<String> suggestedReplies;
-        if (career.isBlank() && !skippedCareer && userTurnCount < 2) {
-            step = 1;
-            readyToSave = false;
-            reply = "สวัสดีครับ! พี่ LZ อยากทำความรู้จักตัวตนและบุคลิกการเรียนของคุณเพื่อปรับการสอนวิชา"
-                    + subjectName + " ให้เข้ามือที่สุด เริ่มจากตอนนี้คุณสนใจเรื่องไหน หรือโตขึ้นอยากทำอาชีพอะไรครับ?";
-            suggestedReplies = defaultStudentSuggestionsForStep(1);
-        } else if (style.isBlank() && traits.isEmpty() && userTurnCount < 2) {
-            step = 2;
-            readyToSave = false;
-            reply = career.isBlank()
-                    ? "เข้าใจเลยครับ งั้นโฟกัสให้เก่งวิชา" + subjectName
-                            + " กันเต็มที่เลย! เวลาเจอโจทย์ยากหรือเรียนเรื่องใหม่ คุณมีบุคลิกแบบไหนและอยากให้พี่ LZ คุยสไตล์ไหนครับ?"
-                    : "เยี่ยมเลยครับ เป้าหมายสาย \"" + career + "\" น่าสนใจมาก! เวลาทำโจทย์ยากหรือเรียนเรื่องใหม่ ๆ ในวิชา"
-                            + subjectName + " คุณมีบุคลิกแบบไหนและอยากให้พี่ LZ คุยสไตล์ไหนครับ?";
-            suggestedReplies = defaultStudentSuggestionsForStep(2);
-        } else if (style.isBlank()) {
-            step = 3;
-            readyToSave = !traits.isEmpty();
-            reply = "เก็บบุคลิกไว้แล้วครับ! คำถามสุดท้าย — อยากให้พี่ LZ อธิบายวิชา" + subjectName
-                    + " แบบไหนถึงจะเข้าหัวคุณที่สุดครับ?";
-            suggestedReplies = defaultStudentSuggestionsForStep(3);
-        } else {
-            step = 3;
+        if (userTurnCount >= TOTAL_PERSONA_STEPS || (!career.isBlank() && !style.isBlank())) {
+            step = TOTAL_PERSONA_STEPS;
             readyToSave = true;
             String traitText = traits.isEmpty() ? "" : " (" + String.join(", ", traits) + ")";
             String focusText = career.isBlank() ? "เน้นพัฒนาวิชา" + subjectName : "สาย \"" + career + "\"";
             if (summary.isBlank()) {
-                summary = buildPersonaSummary(focusText, style, "", traits);
+                String joinedAnswers = String.join(" · ", userAnswers);
+                summary = joinedAnswers.isBlank()
+                        ? buildPersonaSummary(focusText, style, subjectName, traits)
+                        : sanitizePersonaText(joinedAnswers + " (วิชา" + subjectName + ")", MAX_PERSONA_SUMMARY_LEN);
             }
+            String styleClause = style.isBlank()
+                    ? "ตามสไตล์ที่คุณถนัด"
+                    : "และชอบสไตล์ \"" + style + "\"";
             reply = "ครบถ้วนเลยครับ! พี่ LZ รู้จักตัวตนของคุณแล้ว — " + focusText + traitText
-                    + " และชอบสไตล์ \"" + style + "\" กดบันทึก Persona ได้เลย เดี๋ยวพี่ LZ ปรับวิธีสอนและโจทย์วิชา"
+                    + " " + styleClause + " กดบันทึก Persona ได้เลย เดี๋ยวพี่ LZ ปรับวิธีสอนและโจทย์วิชา"
                     + subjectName + " ให้เข้าทางคุณที่สุดครับ";
             suggestedReplies = List.of();
+        } else if (userTurnCount <= 1) {
+            boolean shortUncertainty = career.isBlank() && !skippedCareer && isShortUncertainty(latestUserTurn);
+            if (shortUncertainty) {
+                step = 1;
+                readyToSave = false;
+                reply = "สวัสดีครับ! พี่ LZ อยากทำความรู้จักตัวตนและบุคลิกการเรียนของคุณเพื่อปรับการสอนวิชา"
+                        + subjectName + " ให้เข้ามือที่สุด เริ่มจากตอนนี้คุณสนใจเรื่องไหน หรือโตขึ้นอยากทำอาชีพอะไรครับ?";
+                suggestedReplies = defaultStudentSuggestionsForStep(1);
+            } else {
+                step = 2;
+                readyToSave = false;
+                reply = career.isBlank()
+                        ? "เข้าใจเลยครับ งั้นโฟกัสให้เก่งวิชา" + subjectName
+                                + " กันเต็มที่เลย! เวลาเจอโจทย์ยากหรือเรียนเรื่องใหม่ คุณมีบุคลิกแบบไหนและอยากให้พี่ LZ คุยสไตล์ไหนครับ?"
+                        : "เยี่ยมเลยครับ เป้าหมายสาย \"" + career + "\" น่าสนใจมาก! เวลาทำโจทย์ยากหรือเรียนเรื่องใหม่ ๆ ในวิชา"
+                                + subjectName + " คุณมีบุคลิกแบบไหนและอยากให้พี่ LZ คุยสไตล์ไหนครับ?";
+                suggestedReplies = defaultStudentSuggestionsForStep(2);
+            }
+        } else {
+            step = 3;
+            readyToSave = false;
+            reply = "เก็บบุคลิกไว้แล้วครับ! คำถามสุดท้าย — อยากให้พี่ LZ อธิบายวิชา" + subjectName
+                    + " แบบไหนถึงจะเข้าหัวคุณที่สุดครับ?";
+            suggestedReplies = defaultStudentSuggestionsForStep(3);
         }
         return new PersonaChatResponse(reply, career, style, summary, readyToSave,
                 traits, suggestedReplies, step, TOTAL_PERSONA_STEPS);
+    }
+
+    private static boolean isShortUncertainty(String text) {
+        if (text == null || text.isBlank()) return true;
+        String lower = text.trim().toLowerCase();
+        if (lower.length() > 40) return false;
+        return lower.contains("ไม่แน่ใจ") || lower.contains("ยังไม่รู้")
+                || lower.contains("ไม่รู้") || lower.contains("คิดไม่ออก")
+                || lower.contains("ยังไม่มี");
     }
 
     private static List<String> defaultStudentSuggestionsForStep(int step) {
@@ -605,7 +632,11 @@ public class StudentGoalItemController {
         }
     }
     public record PersonaChatTurn(String role, String content) {}
-    public record PersonaChatRequest(Long classroomId, List<PersonaChatTurn> messages) {}
+    public record PersonaChatRequest(Long classroomId, List<PersonaChatTurn> messages, Boolean reset) {
+        public PersonaChatRequest(Long classroomId, List<PersonaChatTurn> messages) {
+            this(classroomId, messages, null);
+        }
+    }
     public record PersonaChatResponse(
             String reply,
             String dreamCareer,

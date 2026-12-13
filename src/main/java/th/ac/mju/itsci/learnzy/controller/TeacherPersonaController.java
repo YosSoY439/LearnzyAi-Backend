@@ -1,5 +1,7 @@
 package th.ac.mju.itsci.learnzy.controller;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
@@ -34,6 +36,8 @@ import java.util.Map;
 @RestController
 @RequestMapping("/api/teacher/personas")
 public class TeacherPersonaController {
+
+    private static final Logger log = LoggerFactory.getLogger(TeacherPersonaController.class);
 
     private static final List<PersonaPreset> PRESETS = List.of(
             new PersonaPreset("calm", "ครูใจเย็น", "พูดใจเย็น ให้กำลังใจ อธิบายสั้น ๆ ทีละแนวคิด ถามให้นักเรียนลองคิดก่อนให้คำใบ้"),
@@ -237,7 +241,6 @@ public class TeacherPersonaController {
     }
 
     @PostMapping("/profile-chat")
-    @Transactional(readOnly = true)
     public TeacherPersonaChatResponse profileChat(
             @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authHeader,
             @RequestBody(required = false) TeacherPersonaChatRequest request) {
@@ -271,7 +274,7 @@ public class TeacherPersonaController {
         String subjectName = classroom == null || classroom.getSubjectName() == null || classroom.getSubjectName().isBlank()
                 ? "รายวิชาที่สอน" : classroom.getSubjectName().trim();
         String existingPersona = StudentGoalItemController.sanitizePersonaText(
-                request.currentPersona() != null && !request.currentPersona().isBlank()
+                request.currentPersona() != null
                         ? request.currentPersona()
                         : caller.getTeacherPersona(),
                 MAX_TEACHER_PERSONA_LEN);
@@ -296,13 +299,16 @@ public class TeacherPersonaController {
                 String userPrompt = "รายวิชา: " + subjectName
                         + "\nจำนวนรอบที่คุณครูตอบแล้ว: " + userTurnCount
                         + "\nPersona เดิมของครู: \"" + existingPersona + "\"\n<transcript>\n" + transcript + "</transcript>";
-                String raw = geminiService.askShortPrompt(systemPrompt, userPrompt, 620);
+                String raw = geminiService.askShortPrompt(systemPrompt, userPrompt, 960);
                 TeacherPersonaChatResponse parsed = parseTeacherPersonaJson(raw, existingPersona, subjectName, userTurnCount);
                 if (parsed != null) {
                     return parsed;
                 }
-            } catch (Exception ignored) {
-                // Fall back to deterministic Thai builder below
+                log.warn("TeacherPersonaController.profileChat: parseTeacherPersonaJson returned null (classroomId={}, userTurnCount={})",
+                        request.classroomId(), userTurnCount);
+            } catch (Exception ex) {
+                log.warn("TeacherPersonaController.profileChat: Gemini askShortPrompt failed, falling back (classroomId={})",
+                        request.classroomId(), ex);
             }
         }
         return buildFallbackTeacherPersonaResponse(cleanedTurns, subjectName, existingPersona, userTurnCount);

@@ -10,7 +10,10 @@ import org.mockito.ArgumentCaptor;
 import org.springframework.boot.web.servlet.FilterRegistrationBean;
 import org.springframework.core.Ordered;
 import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
 import org.springframework.mock.web.MockFilterChain;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.mock.web.MockHttpServletResponse;
@@ -18,7 +21,9 @@ import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.web.filter.CorsFilter;
 import org.springframework.web.server.ResponseStatusException;
+import org.springframework.web.servlet.resource.NoResourceFoundException;
 import th.ac.mju.itsci.learnzy.config.WebConfig;
+import th.ac.mju.itsci.learnzy.controller.ApiExceptionHandler;
 import th.ac.mju.itsci.learnzy.controller.AuthController;
 import th.ac.mju.itsci.learnzy.controller.ChatbotController;
 import th.ac.mju.itsci.learnzy.controller.SchoolController;
@@ -1030,15 +1035,29 @@ class LearnZySecurityAndCoreUnitTests {
         assertFalse(step2Res.readyToSave());
         assertFalse(step2Res.suggestedReplies().isEmpty());
 
-        var step3Ready = controller.personaChat("Bearer stu72",
+        var turn2Step3Ask = controller.personaChat("Bearer stu72",
                 new StudentGoalItemController.PersonaChatRequest(
                         22L, List.of(
                         new StudentGoalItemController.PersonaChatTurn("user", "อยากเป็นแพทย์"),
                         new StudentGoalItemController.PersonaChatTurn("user", "ชอบคุยสนุกเป็นกันเอง มีมุกนิดๆ"))));
-        assertEquals("แพทย์", step3Ready.dreamCareer());
-        assertTrue(step3Ready.traits().contains("ชอบคุยสนุกเป็นกันเอง"));
-        assertTrue(step3Ready.readyToSave());
-        assertTrue(step3Ready.personaSummary().contains("ชอบคุยสนุกเป็นกันเอง"));
+        assertEquals("แพทย์", turn2Step3Ask.dreamCareer());
+        assertEquals(3, turn2Step3Ask.step());
+        assertTrue(turn2Step3Ask.traits().contains("ชอบคุยสนุกเป็นกันเอง"));
+        assertFalse(turn2Step3Ask.readyToSave());
+        assertFalse(turn2Step3Ask.suggestedReplies().isEmpty());
+
+        var turn3Done = controller.personaChat("Bearer stu72",
+                new StudentGoalItemController.PersonaChatRequest(
+                        22L, List.of(
+                        new StudentGoalItemController.PersonaChatTurn("user", "อยากเป็นแพทย์"),
+                        new StudentGoalItemController.PersonaChatTurn("user", "ชอบคุยสนุกเป็นกันเอง มีมุกนิดๆ"),
+                        new StudentGoalItemController.PersonaChatTurn("user", "ยกตัวอย่างเห็นภาพ"))));
+        assertEquals("แพทย์", turn3Done.dreamCareer());
+        assertEquals("ยกตัวอย่างเห็นภาพ", turn3Done.learningStyle());
+        assertEquals(3, turn3Done.step());
+        assertTrue(turn3Done.readyToSave());
+        assertTrue(turn3Done.suggestedReplies().isEmpty());
+        assertTrue(turn3Done.personaSummary().contains("ชอบคุยสนุกเป็นกันเอง"));
 
         // Skipping career ("ยังไม่แน่ใจ แต่อยากเก่งวิชานี้") advances cleanly through step 2 -> step 3 without looping
         var skippedStep2 = controller.personaChat("Bearer stu72",
@@ -1776,6 +1795,252 @@ class LearnZySecurityAndCoreUnitTests {
         List<Map<String, String>> otherMedals = (List<Map<String, String>>) history.get("otherRoomsMasteredMedals");
         assertNotNull(otherMedals);
         assertEquals(2, otherMedals.size());
+    }
+
+    @Test
+    void apiExceptionHandlerHandleNotFoundReturns404Json() {
+        ApiExceptionHandler handler = new ApiExceptionHandler();
+        ResponseEntity<Map<String, Object>> response = handler.handleNotFound(
+                new NoResourceFoundException(HttpMethod.GET, "/api/nonexistent", "/api/nonexistent"));
+        assertEquals(HttpStatus.NOT_FOUND, response.getStatusCode());
+        assertEquals(MediaType.APPLICATION_JSON, response.getHeaders().getContentType());
+        assertNotNull(response.getBody());
+        assertEquals(404, response.getBody().get("status"));
+        assertEquals("Not Found", response.getBody().get("error"));
+        assertFalse(String.valueOf(response.getBody().get("message")).isBlank());
+    }
+
+    @Test
+    void teacherPersonaProfileChatRespectsEmptyCurrentPersonaNullClassroomAndCrossTeacher403() {
+        ClassroomRepository classroomRepo = mock(ClassroomRepository.class);
+        AuthService authService = mock(AuthService.class);
+        GeminiService geminiService = mock(GeminiService.class);
+        RateLimitService rateLimitService = mock(RateLimitService.class);
+
+        UserAccount teacher = user(12L, "TEACHER", "โรงเรียน ก");
+        teacher.setTeacherPersona("Persona เดิมในฐานข้อมูลที่ต้องไม่ถูกใช้หลังเริ่มใหม่");
+
+        Classroom otherRoom = new Classroom();
+        otherRoom.setId(57L);
+        otherRoom.setOwnerTeacherId(999L);
+        otherRoom.setSubjectName("เคมี");
+
+        when(authService.requireUser("Bearer t12", "TEACHER", "ADMIN")).thenReturn(teacher);
+        when(classroomRepo.findById(57L)).thenReturn(Optional.of(otherRoom));
+        doThrow(new ResponseStatusException(HttpStatus.FORBIDDEN, "ไม่มีสิทธิ์เข้าถึงห้องเรียนนี้"))
+                .when(authService).verifyClassroomAccess(teacher, otherRoom);
+        when(geminiService.isApiKeyConfigured()).thenReturn(true);
+        when(geminiService.askShortPrompt(anyString(), anyString(), anyInt()))
+                .thenReturn("{\"reply\":\"คำถามถัดไปครับ\",\"teacherPersona\":\"\",\"traits\":[\"ใจเย็น\"],\"step\":2,\"readyToSave\":false}");
+
+        TeacherPersonaController controller = new TeacherPersonaController(
+                mock(AiPersonaRepository.class), classroomRepo, mock(FaqCacheEntryRepository.class),
+                authService, geminiService, rateLimitService, objectMapper);
+
+        // currentPersona="" ignores caller.getTeacherPersona(), and classroomId=null defaults subjectName
+        ArgumentCaptor<String> userPromptCaptor = ArgumentCaptor.forClass(String.class);
+        var res = controller.profileChat("Bearer t12", new TeacherPersonaController.TeacherPersonaChatRequest(
+                null, List.of(new TeacherPersonaController.TeacherPersonaChatTurn("user", "สอนแบบเป็นกันเอง")), ""));
+        verify(geminiService).askShortPrompt(anyString(), userPromptCaptor.capture(), eq(960));
+        assertTrue(userPromptCaptor.getValue().contains("รายวิชา: รายวิชาที่สอน"));
+        assertTrue(userPromptCaptor.getValue().contains("Persona เดิมของครู: \"\""));
+        assertFalse(userPromptCaptor.getValue().contains("Persona เดิมในฐานข้อมูล"));
+        assertEquals("", res.teacherPersona());
+
+        // Cross-teacher classroomId -> 403 FORBIDDEN
+        ResponseStatusException forbidden = assertThrows(ResponseStatusException.class,
+                () -> controller.profileChat("Bearer t12", new TeacherPersonaController.TeacherPersonaChatRequest(
+                        57L, List.of(new TeacherPersonaController.TeacherPersonaChatTurn("user", "สวัสดี")), null)));
+        assertEquals(HttpStatus.FORBIDDEN, forbidden.getStatusCode());
+    }
+
+    @Test
+    void studentPersonaChatResetIgnoresSavedDbFreeTextCompletesIn3TurnsAndGeminiJsonScrubsPii() {
+        StudentGoalItemRepository goalRepo = mock(StudentGoalItemRepository.class);
+        ClassroomRepository classroomRepo = mock(ClassroomRepository.class);
+        ClassroomStudentRepository enrollmentRepo = mock(ClassroomStudentRepository.class);
+        AuthService authService = mock(AuthService.class);
+        GeminiService geminiService = mock(GeminiService.class);
+        RateLimitService rateLimitService = mock(RateLimitService.class);
+
+        Classroom room = new Classroom();
+        room.setId(23L);
+        room.setSubjectName("ภาษาไทย");
+        UserAccount student = user(73L, "STUDENT", "โรงเรียน ก");
+        student.setDisplayName("น้องฟ้า");
+
+        StudentGoalItem savedGoal = new StudentGoalItem();
+        savedGoal.setStudentId(73L);
+        savedGoal.setClassroomId(23L);
+        savedGoal.setDreamCareer("แพทย์");
+        savedGoal.setLearningStyle("อธิบายสั้นกระชับ");
+        savedGoal.setPersonaSummary("อยากเป็นแพทย์ · ชอบอธิบายสั้นกระชับ");
+
+        when(authService.requireUser("Bearer stu73", "STUDENT")).thenReturn(student);
+        when(classroomRepo.findById(23L)).thenReturn(Optional.of(room));
+        when(enrollmentRepo.existsByClassroomIdAndStudentId(23L, 73L)).thenReturn(true);
+        when(goalRepo.findFirstByStudentIdAndClassroomId(73L, 23L)).thenReturn(Optional.of(savedGoal));
+        when(geminiService.isApiKeyConfigured()).thenReturn(false);
+
+        StudentGoalItemController controller = new StudentGoalItemController(
+                goalRepo, classroomRepo, enrollmentRepo, mock(UserAccountRepository.class),
+                authService, geminiService, rateLimitService, objectMapper);
+
+        // 1. reset = true ignores saved DB dreamCareer/learningStyle/personaSummary
+        var resetTurn1 = controller.personaChat("Bearer stu73",
+                new StudentGoalItemController.PersonaChatRequest(
+                        23L, List.of(new StudentGoalItemController.PersonaChatTurn("user", "ชอบวาดภาพและออกแบบ")), true));
+        assertEquals("", resetTurn1.dreamCareer());
+        assertEquals("", resetTurn1.learningStyle());
+        assertEquals(2, resetTurn1.step());
+        assertFalse(resetTurn1.readyToSave());
+
+        // 2. Free-text without cue matches advances Turn 1 -> 2 -> 3 and completes on Turn 3
+        var freeTurn2 = controller.personaChat("Bearer stu73",
+                new StudentGoalItemController.PersonaChatRequest(
+                        23L, List.of(
+                        new StudentGoalItemController.PersonaChatTurn("user", "ชอบวาดภาพและออกแบบ"),
+                        new StudentGoalItemController.PersonaChatTurn("user", "ชอบบรรยากาศแบบเป็นกันเอง")), true));
+        assertEquals(3, freeTurn2.step());
+        assertFalse(freeTurn2.readyToSave());
+        assertFalse(freeTurn2.suggestedReplies().isEmpty());
+
+        var freeTurn3 = controller.personaChat("Bearer stu73",
+                new StudentGoalItemController.PersonaChatRequest(
+                        23L, List.of(
+                        new StudentGoalItemController.PersonaChatTurn("user", "ชอบวาดภาพและออกแบบ"),
+                        new StudentGoalItemController.PersonaChatTurn("user", "ชอบบรรยากาศแบบเป็นกันเอง"),
+                        new StudentGoalItemController.PersonaChatTurn("user", "ชอบอ่านสรุปแบบตารางและภาพจำ")), true));
+        assertEquals(3, freeTurn3.step());
+        assertTrue(freeTurn3.readyToSave());
+        assertTrue(freeTurn3.suggestedReplies().isEmpty());
+        assertFalse(freeTurn3.personaSummary().isBlank());
+        assertTrue(freeTurn3.personaSummary().contains("ภาษาไทย"));
+
+        // 3. Gemini JSON parsing works and outbound PII is scrubbed from <transcript>
+        when(geminiService.isApiKeyConfigured()).thenReturn(true);
+        when(geminiService.askShortPrompt(anyString(), anyString(), anyInt())).thenReturn(
+                "{\"reply\":\"เข้าใจแล้วครับ!\",\"dreamCareer\":\"นักวิจัย\",\"learningStyle\":\"ค่อยๆ ไล่ทีละขั้น\","
+                        + "\"personaSummary\":\"อยากเป็นนักวิจัย · ชอบค่อยๆ ไล่ทีละขั้น\","
+                        + "\"traits\":[\"ละเอียดรอบคอบ\"],\"suggestedReplies\":[],\"step\":3,\"readyToSave\":true}");
+        ArgumentCaptor<String> promptCaptor = ArgumentCaptor.forClass(String.class);
+        var geminiRes = controller.personaChat("Bearer stu73",
+                new StudentGoalItemController.PersonaChatRequest(
+                        23L, List.of(new StudentGoalItemController.PersonaChatTurn(
+                        "user", "ติดต่อได้ที่ student@example.com หรือ 0812345678 อยากเป็นนักวิจัย")), true));
+        verify(geminiService).askShortPrompt(anyString(), promptCaptor.capture(), eq(900));
+        assertFalse(promptCaptor.getValue().contains("student@example.com"));
+        assertFalse(promptCaptor.getValue().contains("0812345678"));
+        assertTrue(promptCaptor.getValue().contains("[REDACTED_EMAIL]"));
+        assertTrue(promptCaptor.getValue().contains("[REDACTED_PHONE]"));
+        assertEquals("นักวิจัย", geminiRes.dreamCareer());
+        assertEquals("ค่อยๆ ไล่ทีละขั้น", geminiRes.learningStyle());
+        assertTrue(geminiRes.readyToSave());
+    }
+
+    @Test
+    void chatbotHistoryTranslatesBuiltInTopicsDeduplicatesMedalsLocksMastered100AndDisablesFaqForLearningStyle() {
+        ClassroomRepository classroomRepo = mock(ClassroomRepository.class);
+        ClassroomStudentRepository enrollmentRepo = mock(ClassroomStudentRepository.class);
+        TutorChatMessageRepository chatRepo = mock(TutorChatMessageRepository.class);
+        StudentActivityRepository activityRepo = mock(StudentActivityRepository.class);
+        StudentGoalItemRepository goalRepo = mock(StudentGoalItemRepository.class);
+        FaqCacheEntryRepository faqRepo = mock(FaqCacheEntryRepository.class);
+        GeminiService geminiService = mock(GeminiService.class);
+        AuthService authService = mock(AuthService.class);
+
+        UserAccount student = user(81L, "STUDENT", "โรงเรียน ก");
+        student.setDisplayName("น้องต้น");
+
+        Classroom currentRoom = new Classroom();
+        currentRoom.setId(95L);
+        currentRoom.setSubjectName("ฟิสิกส์");
+        currentRoom.setGradeLevel("ม.4");
+        currentRoom.setLessonScope("แรงและการเคลื่อนที่");
+        currentRoom.setScaffoldingLevel(2);
+
+        Classroom mathRoom = new Classroom();
+        mathRoom.setId(96L);
+        mathRoom.setSubjectName("คณิตศาสตร์");
+        mathRoom.setGradeLevel("ม.4");
+
+        when(authService.requireUser("Bearer stu81", "STUDENT", "TEACHER", "ADMIN")).thenReturn(student);
+        when(authService.findTeacherDisplayNameByUserId(any())).thenReturn("ครูฟิสิกส์");
+        when(classroomRepo.findById(95L)).thenReturn(Optional.of(currentRoom));
+        when(classroomRepo.findAllById(any())).thenReturn(List.of(mathRoom));
+        when(enrollmentRepo.existsByClassroomIdAndStudentId(95L, 81L)).thenReturn(true);
+        when(chatRepo.findTop60ByStudentIdAndClassroomIdOrderByCreatedAtDesc(81L, 95L)).thenReturn(List.of());
+        when(chatRepo.findTop120ByClassroomIdAndRoleAndCreatedAtAfterOrderByCreatedAtDesc(any(), any(), any()))
+                .thenReturn(List.of());
+        when(geminiService.generateQueryEmbedding(anyString(), anyInt())).thenReturn(List.of());
+
+        StudentActivity currentAct = new StudentActivity();
+        currentAct.setStudentId(81L);
+        currentAct.setClassroomId(95L);
+        currentAct.setProgressByTopicJson("{\"lesson-แรงและการเคลื่อนที่\":100}");
+
+        // Two duplicate StudentActivity rows for classroom 96 with trigonometry=100
+        StudentActivity mathAct1 = new StudentActivity();
+        mathAct1.setStudentId(81L);
+        mathAct1.setClassroomId(96L);
+        mathAct1.setProgressByTopicJson("{\"trigonometry\":100}");
+        StudentActivity mathAct2 = new StudentActivity();
+        mathAct2.setStudentId(81L);
+        mathAct2.setClassroomId(96L);
+        mathAct2.setProgressByTopicJson("{\"trigonometry\":100}");
+
+        when(activityRepo.findFirstByStudentIdAndClassroomId(81L, 95L)).thenReturn(Optional.of(currentAct));
+        when(activityRepo.findByStudentId(81L)).thenReturn(List.of(currentAct, mathAct1, mathAct2));
+        when(activityRepo.save(any())).thenAnswer(inv -> inv.getArgument(0));
+
+        ChatbotController chatbot = new ChatbotController(
+                classroomRepo, enrollmentRepo, mock(CourseMaterialRepository.class),
+                geminiService, mock(MaterialIngestionService.class), mock(AiPersonaRepository.class),
+                faqRepo, chatRepo, activityRepo, goalRepo,
+                new BehaviorRiskService(), new RateLimitService(), authService, objectMapper);
+
+        // 1. getChatHistory translates "trigonometry" -> "ตรีโกณมิติ" and deduplicates duplicate rows
+        Map<String, Object> history = chatbot.getChatHistory("Bearer stu81", 95L);
+        assertEquals(1, history.get("otherRoomsMasteredCount"));
+        @SuppressWarnings("unchecked")
+        List<Map<String, String>> medals = (List<Map<String, String>>) history.get("otherRoomsMasteredMedals");
+        assertNotNull(medals);
+        assertEquals(1, medals.size());
+        assertEquals("trigonometry", medals.get(0).get("topicKey"));
+        assertEquals("ตรีโกณมิติ", medals.get(0).get("label"));
+        assertEquals("คณิตศาสตร์", medals.get(0).get("subjectName"));
+
+        // 2. faqEligible == false when learningStyle is set (even with blank personaSummary)
+        StudentGoalItem styleOnlyGoal = new StudentGoalItem();
+        styleOnlyGoal.setStudentId(81L);
+        styleOnlyGoal.setClassroomId(95L);
+        styleOnlyGoal.setLearningStyle("ยกตัวอย่างเห็นภาพ");
+        styleOnlyGoal.setPersonaSummary("");
+        when(goalRepo.findFirstByStudentIdAndClassroomId(81L, 95L)).thenReturn(Optional.of(styleOnlyGoal));
+
+        ChatbotController.ChatRequest normalReq = new ChatbotController.ChatRequest(
+                List.of(new ChatbotController.ChatTurn("user", "แรงเสียดทานคืออะไร")),
+                95L, "", "น้องต้น", "ม.4", 20, false, 0, 5, 5, 0, 0, 0, 5, null, "NORMAL", 0, 0, false, "AUTO");
+        Object prepared = ReflectionTestUtils.invokeMethod(chatbot, "prepareChat", student, normalReq);
+        assertNotNull(prepared);
+        assertEquals(Boolean.FALSE, ReflectionTestUtils.invokeMethod(prepared, "faqEligible"));
+
+        // 3. 100% mastered topic stays locked at 100 on negative masteryDelta
+        when(geminiService.askChatbotRouted(anyString(), anyList(), anyString()))
+                .thenReturn(new GeminiService.ChatGenerationResult(
+                        "ลองทบทวนสูตรแรงเสียดทานอีกครั้งนะครับ\n"
+                                + "[[LEARNZY_META:{\"topic\":\"แรงและการเคลื่อนที่\",\"masteryDelta\":-10,"
+                                + "\"hintLevel\":1,\"selfSolved\":false,\"aiRiskFlag\":\"NONE\",\"aiRiskNote\":\"\","
+                                + "\"quickQuiz\":null,\"suggestedActions\":[],\"suggestedQuestions\":[]}]]",
+                        "FLASH_LITE", false));
+        ChatbotController.ChatRequest answerReq = new ChatbotController.ChatRequest(
+                List.of(new ChatbotController.ChatTurn("user", "น่าจะเท่ากับศูนย์ครับ")),
+                95L, "", "น้องต้น", "ม.4", 20, false, 0, 5, 5, 0, 0, 0, 5, null, "NORMAL", 0, 0, false, "AUTO");
+        Map<String, Object> chatResult = chatbot.chat("Bearer stu81", answerReq);
+        @SuppressWarnings("unchecked")
+        Map<String, Integer> progress = (Map<String, Integer>) chatResult.get("serverProgressByTopic");
+        assertNotNull(progress);
+        assertEquals(100, progress.get("lesson-แรงและการเคลื่อนที่"));
     }
 
     private static UserAccount user(Long id, String role, String school) {
