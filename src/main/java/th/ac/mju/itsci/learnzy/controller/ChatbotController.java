@@ -610,8 +610,8 @@ public class ChatbotController {
                         teacherMaterialChunks,
                         recentOwnMessages));
 
-        // ตรวจจับการตอบซ้ำแพทเทิร์นเดียวกับเพื่อนในห้องเรียนเดียวกัน (ยกเว้นโจทย์จากเอกสารครู)
-        if (!recentPeerMessages.isEmpty()) {
+        // ตรวจจับการตอบซ้ำแพทเทิร์นเดียวกับเพื่อนในห้องเรียนเดียวกัน (ยกเว้นโจทย์จากเอกสารครู ปุ่มระบบ และคำขออธิบาย/สรุป)
+        if (!recentPeerMessages.isEmpty() && !isPureExplanationOrHintRequest(latestUserText)) {
             risk = behaviorRiskService.evaluateWithPeerPatterns(risk, latestUserText, recentPeerMessages, teacherMaterialChunks);
         }
 
@@ -1000,7 +1000,7 @@ public class ChatbotController {
                   * ใช้เป็นจุดเช็กความเข้าใจสั้น ๆ ที่สนุกและไม่กดดัน โดยแทรกอย่างเป็นธรรมชาติทุก ๆ 2–3 รอบการสอนหลังอธิบายแนวคิดสำคัญเสร็จ (ตามจังหวะที่ระบุใน `<student_context>`) และ **ต้องส่ง `quickQuiz` ทันที** เมื่อนักเรียนกดปุ่มหรือขอ *"ทวนความเข้าใจ / เช็กความเข้าใจ / ควิซสั้น / ทดสอบความเข้าใจ"* (ตราบใดที่อยู่ในขอบเขตวิชาและไม่ใช่โหมดดวลบอส)
                   * **ห้ามส่ง `quickQuiz` ติดต่อกัน 2 รอบเด็ดขาด** และในรอบที่กำลังพาคำนวณค้างกลางโจทย์ของนักเรียน ตรวจคำตอบผิดต้องใบ้เพิ่ม ทักทาย หรือโหมดดวลบอส ให้ใส่ `quickQuiz: null` แล้วใช้คำถามปลายเปิดในข้อความหลักแทน
                   * **ห้ามตอบเพียงคำรับคำสั้น ๆ เช่น 'ยินดีครับ' หรือ 'ได้เลยครับ' โดยไม่มีเนื้อหาหรือการ์ด `quickQuiz` ต่อท้ายเด็ดขาด** และห้ามเฉลยคำตอบของควิซไว้ในเนื้อความหลัก
-                  * รูปแบบ JSON object: {"question":"คำถามเช็กความเข้าใจสั้น ๆ 1 ข้อ","options":["ก. ตัวเลือกที่ 1","ข. ตัวเลือกที่ 2","ค. ตัวเลือกที่ 3"],"correctIndex":0} (มี 3–4 ตัวเลือก และตรวจ `correctIndex` แบบ 0-based ให้ถูกต้อง 100%%)
+                  * รูปแบบ JSON object: {"question":"คำถามเช็กความเข้าใจสั้น ๆ 1 ข้อ","options":["ก. ตัวเลือกที่ 1","ข. ตัวเลือกที่ 2","ค. ตัวเลือกที่ 3"],"correctIndex":0} (มี 3–4 ตัวเลือก และตรวจ `correctIndex` แบบ 0-based ให้ถูกต้อง 100%%) **ห้ามพิมพ์ JSON {"question":...} ลงในเนื้อความหลักเด็ดขาด ต้องใส่ไว้ในคีย์ quickQuiz ภายในแท็ก [[LEARNZY_META:...]] เท่านั้น**
                   * **คุณภาพตัวเลือก:** ห้ามสร้างตัวเลือกหลอกแบบผิดชัดหรือไร้สาระ ทุกตัวเลือกหลอกต้องมาจากจุดที่นักเรียนมักเข้าใจคลาดเคลื่อนจริง (misconception-based distractors)
                   * **รูปแบบข้อความเมื่อส่ง quickQuiz:** ห้ามพิมพ์คำถามหรือตัวเลือก ก. ข. ค. ซ้ำลงในเนื้อความหลัก และห้ามจบข้อความหลักด้วยเครื่องหมาย ":" เปล่า ๆ ให้ต่อท้ายด้วยประโยคชวนสั้น ๆ เป็นธรรมชาติเพียง 1 ประโยคเดียว (ห้ามพูดซ้ำสองประโยคเรื่อง "การ์ดด้านล่าง") เช่น "ลองกดเช็กความเข้าใจสั้น ๆ ด้านล่างดูนะครับ" (และห้ามใส่ `"QUICK_CHECK"` ใน `suggestedActions` ในรอบที่มี `quickQuiz` แล้ว)
                 - masteryDelta:
@@ -1789,23 +1789,7 @@ public class ChatbotController {
                     aiRiskFlag = node.path("aiRiskFlag").asText("NONE").trim().toUpperCase();
                     aiRiskNote = node.path("aiRiskNote").asText("").trim();
                     JsonNode quizNode = node.path("quickQuiz");
-                    if (quizNode.isObject()) {
-                        String qText = MathTextSanitizer.sanitize(quizNode.path("question").asText("").trim());
-                        JsonNode optsNode = quizNode.path("options");
-                        List<String> opts = new ArrayList<>();
-                        if (optsNode.isArray()) {
-                            for (JsonNode opt : optsNode) {
-                                String cleanOpt = MathTextSanitizer.sanitize(opt.asText("").trim());
-                                if (!cleanOpt.isBlank() && opts.size() < 4) opts.add(cleanOpt);
-                            }
-                        }
-                        int correctIdx = quizNode.has("correctIndex")
-                                ? quizNode.path("correctIndex").asInt(-1)
-                                : quizNode.path("correct_index").asInt(-1);
-                        if (!qText.isBlank() && opts.size() >= 2 && correctIdx >= 0 && correctIdx < opts.size()) {
-                            quickQuiz = new QuickQuizData(qText, opts, correctIdx);
-                        }
-                    }
+                    quickQuiz = parseQuickQuizNode(quizNode);
                     JsonNode actionsNode = node.path("suggestedActions");
                     if (actionsNode.isArray()) {
                         List<String> parsedActions = new ArrayList<>();
@@ -1861,9 +1845,93 @@ public class ChatbotController {
                 stripped = normalized.substring(0, partialTail).trim();
             }
         }
+        InlineQuizRescue rescuedInline = rescueAndStripInlineQuickQuiz(stripped);
+        if (quickQuiz == null && rescuedInline.quickQuiz() != null) {
+            quickQuiz = rescuedInline.quickQuiz();
+        }
+        stripped = rescuedInline.cleanedText();
         String clean = MathTextSanitizer.sanitize(stripped.trim());
         return new ParsedMeta(clean, topic, masteryDelta, hintLevel, selfSolved, aiRiskFlag, aiRiskNote,
                 quickQuiz, suggestedActions, suggestedQuestions);
+    }
+
+    private QuickQuizData parseQuickQuizNode(JsonNode quizNode) {
+        if (quizNode == null || !quizNode.isObject()) {
+            return null;
+        }
+        String qText = MathTextSanitizer.sanitize(quizNode.path("question").asText("").trim());
+        JsonNode optsNode = quizNode.path("options");
+        List<String> opts = new ArrayList<>();
+        if (optsNode.isArray()) {
+            for (JsonNode opt : optsNode) {
+                String cleanOpt = MathTextSanitizer.sanitize(opt.asText("").trim());
+                if (!cleanOpt.isBlank() && opts.size() < 4) {
+                    opts.add(cleanOpt);
+                }
+            }
+        }
+        int correctIdx = quizNode.has("correctIndex")
+                ? quizNode.path("correctIndex").asInt(-1)
+                : quizNode.path("correct_index").asInt(-1);
+        if (!qText.isBlank() && opts.size() >= 2 && correctIdx >= 0 && correctIdx < opts.size()) {
+            return new QuickQuizData(qText, opts, correctIdx);
+        }
+        return null;
+    }
+
+    private record InlineQuizRescue(String cleanedText, QuickQuizData quickQuiz) {}
+
+    private InlineQuizRescue rescueAndStripInlineQuickQuiz(String text) {
+        if (text == null || !text.contains("\"question\"") || !text.contains("\"options\"")) {
+            return new InlineQuizRescue(text == null ? "" : text, null);
+        }
+        QuickQuizData rescued = null;
+        StringBuilder out = new StringBuilder(text.length());
+        int cursor = 0;
+        while (cursor < text.length()) {
+            int braceIdx = text.indexOf('{', cursor);
+            if (braceIdx < 0) {
+                out.append(text, cursor, text.length());
+                break;
+            }
+            int objEnd = findJsonObjectEnd(text, braceIdx);
+            if (objEnd <= braceIdx) {
+                out.append(text, cursor, braceIdx + 1);
+                cursor = braceIdx + 1;
+                continue;
+            }
+            String candidate = text.substring(braceIdx, objEnd);
+            if (candidate.contains("\"question\"") && candidate.contains("\"options\"")
+                    && (candidate.contains("\"correctIndex\"") || candidate.contains("\"correct_index\""))) {
+                try {
+                    JsonNode node = objectMapper.readTree(candidate);
+                    QuickQuizData parsed = parseQuickQuizNode(node);
+                    if (parsed != null || node.has("question") && node.has("options")) {
+                        if (rescued == null && parsed != null) {
+                            rescued = parsed;
+                        }
+                        int sliceStart = braceIdx;
+                        String prefix = text.substring(cursor, sliceStart);
+                        prefix = prefix.replaceFirst("(?s)```(?:json)?\\s*$", "");
+                        out.append(prefix);
+                        cursor = objEnd;
+                        while (cursor < text.length() && Character.isWhitespace(text.charAt(cursor))) {
+                            cursor++;
+                        }
+                        if (text.startsWith("```", cursor)) {
+                            cursor += 3;
+                        }
+                        continue;
+                    }
+                } catch (Exception ignored) {
+                    // Leave untouched if not valid JSON
+                }
+            }
+            out.append(text, cursor, braceIdx + 1);
+            cursor = braceIdx + 1;
+        }
+        String cleaned = out.toString().replaceAll("\\n{3,}", "\n\n").trim();
+        return new InlineQuizRescue(cleaned, rescued);
     }
 
     private static final Set<String> PHYSICS_BROAD_KEYS = Set.of(
@@ -2351,6 +2419,16 @@ public class ChatbotController {
                     .limit(maxResults)
                     .map(ScoredMaterial::material)
                     .toList();
+        }
+
+        // เมื่อเป็นการถามปูพื้นฐาน/ภาพรวมกว้าง ๆ ที่ไม่มีคำเฉพาะตรงกับไฟล์ ให้หยิบตัวอย่างเนื้อหาบทเรียนของครูมาเป็นบริบทเงียบ ๆ
+        if (!explicitDocQuery) {
+            List<CourseMaterial> nonEmptyOrdered = ordered.stream()
+                    .filter(m -> m.getContentChunk() != null && !m.getContentChunk().isBlank())
+                    .toList();
+            if (!nonEmptyOrdered.isEmpty()) {
+                return sampleEvenly(nonEmptyOrdered, MAX_SILENT_SUPPLEMENT_MATERIALS);
+            }
         }
 
         return List.of();

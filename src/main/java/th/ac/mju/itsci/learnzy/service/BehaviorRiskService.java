@@ -55,6 +55,8 @@ public class BehaviorRiskService {
         String evalDetectText = matchedTeacher ? normalizeForDetection(evalText) : detectText;
         boolean hasSubstantialStudentAddition = matchedTeacher && normalizeForMatch(evalText).length() >= 45;
         boolean teacherExempt = matchedTeacher && !hasSubstantialStudentAddition;
+        boolean quickPromptExempt = !telemetry.pastedThisTurn() && isBuiltInQuickPrompt(normalizeForMatch(text));
+        boolean telemetryExempt = teacherExempt || quickPromptExempt;
         int pastedChars = telemetry.pastedCharsThisTurn();
 
         // 1. วางข้อความ (แยกกรณีวางโจทย์จากเอกสารครูออกจากวางคำตอบ และยกเว้นการวางสั้นมาก < 12 ตัวอักษร เช่น สัญลักษณ์/ช้อยส์สั้น)
@@ -72,14 +74,14 @@ public class BehaviorRiskService {
             }
         }
 
-        // 2. ข้อความยาวผิดปกติเทียบจำนวนครั้งแก้ไข (ยกเว้นโจทย์จากเอกสารครู)
-        if (!teacherExempt && text.length() >= 100 && telemetry.turnEditCount() >= 0 && telemetry.turnEditCount() <= 3) {
+        // 2. ข้อความยาวผิดปกติเทียบจำนวนครั้งแก้ไข (ยกเว้นโจทย์จากเอกสารครูและปุ่มคำสั่งในระบบ)
+        if (!telemetryExempt && text.length() >= 100 && telemetry.turnEditCount() >= 0 && telemetry.turnEditCount() <= 3) {
             score += 28;
             reasons.add("ส่งข้อความยาวผิดปกติเมื่อเทียบกับจำนวนครั้งที่พิมพ์แก้ไข");
         }
 
         // 3. ความเร็วการป้อนข้อความ (Typing Cadence: ตัวอักษร/วินาที)
-        if (!teacherExempt && text.length() >= 80 && telemetry.turnDurationSeconds() >= 1) {
+        if (!telemetryExempt && text.length() >= 80 && telemetry.turnDurationSeconds() >= 1) {
             double charsPerSec = text.length() / (double) telemetry.turnDurationSeconds();
             if (charsPerSec >= 14.0) {
                 score += 26;
@@ -91,7 +93,7 @@ public class BehaviorRiskService {
         }
 
         // 4. การสลับแท็บ / ออกนอกหน้าต่างก่อนกลับมาส่งคำตอบ
-        if (!teacherExempt && telemetry.turnTabSwitchCount() >= 1) {
+        if (!telemetryExempt && telemetry.turnTabSwitchCount() >= 1) {
             if (telemetry.turnAwaySeconds() >= 8 && text.length() >= 60) {
                 score += 24;
                 reasons.add("สลับแท็บ/หน้าต่างออกไป " + telemetry.turnAwaySeconds() + " วินาที แล้วกลับมาส่งคำตอบยาว");
@@ -102,13 +104,13 @@ public class BehaviorRiskService {
         }
 
         // 5. สำนวนภาษาแบบ AI / คัดลอกคำตอบสำเร็จรูป
-        if (!teacherExempt && AI_STYLE_PATTERN.matcher(evalDetectText).find() && evalText.length() >= 70) {
+        if (!telemetryExempt && AI_STYLE_PATTERN.matcher(evalDetectText).find() && evalText.length() >= 70) {
             score += 22;
             reasons.add("รูปแบบภาษาและโครงสร้างประโยคมีความเป็นทางการหรือคล้ายข้อความที่คัดลอกจาก AI");
         }
 
         // 6. การกระโดดของรูปแบบการเขียนเทียบกับประวัติปกติของนักเรียนคนนี้ (Style Jump)
-        if (!teacherExempt && hasStyleJump(text, telemetry.recentOwnMessages(),
+        if (!telemetryExempt && hasStyleJump(text, telemetry.recentOwnMessages(),
                 telemetry.turnEditCount(), telemetry.turnTabSwitchCount(), telemetry.pastedThisTurn())) {
             score += 20;
             reasons.add("ความยาวและรูปแบบการเขียนกระโดดผิดจากสไตล์ปกติของนักเรียน");
@@ -129,13 +131,13 @@ public class BehaviorRiskService {
         }
 
         // 9. พิมพ์มั่ว/ข้อความซ้ำเพื่อข้ามขั้นตอน (ไม่บังคับ pivot ทันทีเพื่อให้ AI ชวนคิดต่อ)
-        if (!teacherExempt && isEffortlessSpam(detectText, telemetry.recentOwnMessages())) {
+        if (!telemetryExempt && isEffortlessSpam(detectText, telemetry.recentOwnMessages())) {
             score += 15;
             reasons.add("พบการพิมพ์ข้อความซ้ำหรือไม่มีความหมายเพื่อข้ามขั้นตอน");
         }
 
         // 10. ประวัติการวางซ้ำโดยไม่ค่อยพิมพ์เอง
-        if (!telemetry.pastedThisTurn() && !teacherExempt
+        if (!telemetry.pastedThisTurn() && !telemetryExempt
                 && telemetry.cumulativePasteCount() >= 2 && telemetry.cumulativeEditCount() <= 2) {
             score += 18;
             reasons.add("มีประวัติการวางข้อความซ้ำโดยมีการพิมพ์แก้ไขน้อย");
@@ -432,6 +434,15 @@ public class BehaviorRiskService {
                 || normalized.contains("ช่วยอธิบายstep")
                 || normalized.contains("ช่วยสรุปเนื้อหาสำคัญจากสไลด์หรือเอกสาร")
                 || normalized.contains("ช่วยสรุปภาพรวมเนื้อหาสำคัญของวิชา")
+                || normalized.contains("ครูมอบหมายงาน")
+                || normalized.contains("ช่วยปูพื้นฐานและสรุปภาพรวม")
+                || normalized.contains("ช่วยอธิบายปูพื้นฐานบทเรียนนี้")
+                || normalized.contains("ขอควิซเล็ก")
+                || normalized.contains("ขอลองทำโจทย์ฝึกคิด")
+                || normalized.contains("ช่วยยกตัวอย่างใกล้ตัวแบบง่าย")
+                || normalized.contains("ช่วยยกตัวอย่างเรื่องนี้ในชีวิตจริง")
+                || normalized.contains("ช่วยสรุปใจความสำคัญของเรื่องนี้")
+                || normalized.contains("ช่วยทบทวนและตั้งโจทย์ชวนคิดต่อเรื่อง")
                 || normalized.contains("ขอทำโจทย์กลางประจำบทของครู")
                 || normalized.contains("ขอโจทย์ฝึกหัด1ข้อตามบทเรียนนี้")
                 || normalized.contains("ขอโจทย์ฝึกหัดต่ออีก1ข้อ")

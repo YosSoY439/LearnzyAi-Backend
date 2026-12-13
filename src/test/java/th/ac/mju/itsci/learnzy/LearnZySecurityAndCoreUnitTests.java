@@ -22,6 +22,7 @@ import th.ac.mju.itsci.learnzy.entity.Classroom;
 import th.ac.mju.itsci.learnzy.entity.CourseDocument;
 import th.ac.mju.itsci.learnzy.entity.CourseMaterial;
 import th.ac.mju.itsci.learnzy.entity.StudentGoalItem;
+import th.ac.mju.itsci.learnzy.entity.TutorChatMessage;
 import th.ac.mju.itsci.learnzy.entity.UserAccount;
 import th.ac.mju.itsci.learnzy.repository.AiPersonaRepository;
 import th.ac.mju.itsci.learnzy.repository.ClassroomRepository;
@@ -1236,6 +1237,154 @@ class LearnZySecurityAndCoreUnitTests {
         assertNotNull(personaKey);
         assertTrue(personaKey.startsWith("logic:tp-"));
         assertTrue(personaKey.length() <= 80);
+    }
+
+    @Test
+    void peerPatternCheckSkipsBuiltInAssignmentAndOverviewPrompts() {
+        BehaviorRiskService riskService = new BehaviorRiskService();
+        String assignPrompt = "ครูมอบหมายงาน \"ใบงานที่ 1\" (ร้านค้าลดราคาสินค้าทุกชิ้น 10% ต้องการโปรแกรมรับราคาปกติ แล้วแสดงราคาที่ต้องจ่าย จริง) ช่วยชวนคิดและไกด์แนวทางเริ่มต้นทีละขั้นให้หน่อยครับ";
+        String overviewPrompt = "ช่วยปูพื้นฐานและสรุปภาพรวมเรื่องสำคัญของวิชาเทคโนโลยีสารสนเทศ (อัลกอริทึมและผังงาน) พร้อมตัวอย่างใกล้ตัว แล้วชวนฉันคิดไปด้วยกันหน่อย";
+
+        var baseAssign = riskService.evaluateTurn(assignPrompt, false, 0, 2, 0, 0);
+        var afterAssign = riskService.evaluateWithPeerPatterns(baseAssign, assignPrompt, List.of(assignPrompt), List.of());
+        assertFalse(afterAssign.shouldPivotQuestion());
+        assertEquals(0, afterAssign.riskScore());
+
+        var baseOverview = riskService.evaluateTurn(overviewPrompt, false, 0, 2, 0, 0);
+        var afterOverview = riskService.evaluateWithPeerPatterns(baseOverview, overviewPrompt, List.of(overviewPrompt), List.of());
+        assertFalse(afterOverview.shouldPivotQuestion());
+        assertEquals(0, afterOverview.riskScore());
+
+        // Real copied student answer is still flagged
+        String copiedAnswer = "คำตอบคือต้องรับค่าราคาปกติมาก่อนแล้วคำนวณส่วนลดสิบเปอร์เซ็นต์โดยนำราคาปกติคูณศูนย์จุดเก้า";
+        var baseAnswer = riskService.evaluateTurn(copiedAnswer, false, 4, 15, 0, 0);
+        var afterAnswer = riskService.evaluateWithPeerPatterns(baseAnswer, copiedAnswer, List.of(copiedAnswer), List.of());
+        assertTrue(afterAnswer.shouldPivotQuestion());
+
+        // ChatbotController skips peer evaluation for pure explanation/overview requests even if custom phrasing matches a peer
+        ClassroomRepository classroomRepo = mock(ClassroomRepository.class);
+        ClassroomStudentRepository enrollmentRepo = mock(ClassroomStudentRepository.class);
+        TutorChatMessageRepository chatRepo = mock(TutorChatMessageRepository.class);
+        AuthService authService = mock(AuthService.class);
+        Classroom room = new Classroom();
+        room.setId(96L);
+        room.setSubjectName("เทคโนโลยีสารสนเทศ");
+        room.setGradeLevel("ม.5");
+        room.setScaffoldingLevel(2);
+        UserAccount student = user(82L, "STUDENT", "โรงเรียน ก");
+        TutorChatMessage peerMsg = new TutorChatMessage();
+        peerMsg.setStudentId(99L);
+        peerMsg.setClassroomId(96L);
+        peerMsg.setRole("user");
+        peerMsg.setContent(overviewPrompt);
+
+        when(classroomRepo.findById(96L)).thenReturn(Optional.of(room));
+        when(enrollmentRepo.existsByClassroomIdAndStudentId(96L, 82L)).thenReturn(true);
+        when(authService.findTeacherDisplayNameByUserId(any())).thenReturn("Mr.ดัง");
+        when(chatRepo.findTop60ByStudentIdAndClassroomIdOrderByCreatedAtDesc(82L, 96L)).thenReturn(List.of());
+        when(chatRepo.findTop120ByClassroomIdAndRoleAndCreatedAtAfterOrderByCreatedAtDesc(any(), any(), any()))
+                .thenReturn(List.of(peerMsg));
+
+        ChatbotController controller = new ChatbotController(
+                classroomRepo, enrollmentRepo, mock(CourseMaterialRepository.class), mock(GeminiService.class),
+                mock(MaterialIngestionService.class), mock(AiPersonaRepository.class), mock(FaqCacheEntryRepository.class),
+                chatRepo, mock(StudentActivityRepository.class), mock(StudentGoalItemRepository.class),
+                riskService, new RateLimitService(), authService, objectMapper);
+
+        ChatbotController.ChatRequest req = new ChatbotController.ChatRequest(
+                List.of(new ChatbotController.ChatTurn("user", overviewPrompt)),
+                96L, "", "น้องภัส", "ม.5", 0, false, 0, 0, 2, 0, 0, 0, 2, null, "NORMAL", 0, 0, false, null);
+        Object prepared = ReflectionTestUtils.invokeMethod(controller, "prepareChat", student, req);
+        assertNotNull(prepared);
+        BehaviorRiskService.RiskAssessment risk = ReflectionTestUtils.invokeMethod(prepared, "risk");
+        assertNotNull(risk);
+        assertFalse(risk.shouldPivotQuestion());
+    }
+
+    @Test
+    void extractAndStripMetaRescuesAndStripsRawInlineQuickQuizJson() {
+        ChatbotController controller = new ChatbotController(
+                mock(ClassroomRepository.class), mock(ClassroomStudentRepository.class), mock(CourseMaterialRepository.class),
+                mock(GeminiService.class), mock(MaterialIngestionService.class), mock(AiPersonaRepository.class),
+                mock(FaqCacheEntryRepository.class), mock(TutorChatMessageRepository.class), mock(StudentActivityRepository.class),
+                mock(StudentGoalItemRepository.class), new BehaviorRiskService(), new RateLimitService(),
+                mock(AuthService.class), objectMapper);
+
+        String rawLeakedReply = """
+                จัดให้ตามคำขอเลยครับ ลองมาเช็กความเข้าใจสั้น ๆ จากโจทย์ข้อนี้กันดูนะครับ
+
+                {"question": "ในผังงาน (Flowchart) สัญลักษณ์รูปสี่เหลี่ยมด้านขนานมักใช้แทนขั้นตอนใด?", "options": ["ก. ประมวลผล (Process)", "ข. รับข้อมูลและแสดงผลลัพธ์ (Input/Output)", "ค. ตัดสินใจ (Decision)"], "correctIndex": 1}
+
+                ลองกดเลือกคำตอบที่ถูกต้องที่สุดดูนะครับ
+                """;
+        Object parsed = ReflectionTestUtils.invokeMethod(controller, "extractAndStripMeta", rawLeakedReply);
+        assertNotNull(parsed);
+        String cleanReply = ReflectionTestUtils.invokeMethod(parsed, "cleanReply");
+        ChatbotController.QuickQuizData rescuedQuiz = ReflectionTestUtils.invokeMethod(parsed, "quickQuiz");
+
+        assertNotNull(cleanReply);
+        assertFalse(cleanReply.contains("correctIndex"));
+        assertFalse(cleanReply.contains("\"question\""));
+        assertTrue(cleanReply.contains("จัดให้ตามคำขอเลยครับ"));
+        assertTrue(cleanReply.contains("ลองกดเลือกคำตอบที่ถูกต้องที่สุดดูนะครับ"));
+        assertNotNull(rescuedQuiz);
+        assertEquals("ในผังงาน (Flowchart) สัญลักษณ์รูปสี่เหลี่ยมด้านขนานมักใช้แทนขั้นตอนใด?", rescuedQuiz.question());
+        assertEquals(3, rescuedQuiz.options().size());
+        assertEquals(1, rescuedQuiz.correctIndex());
+    }
+
+    @Test
+    void broadLessonQueryStillReceivesSilentTeacherMaterialContext() {
+        ClassroomRepository classroomRepo = mock(ClassroomRepository.class);
+        ClassroomStudentRepository enrollmentRepo = mock(ClassroomStudentRepository.class);
+        CourseMaterialRepository materialRepo = mock(CourseMaterialRepository.class);
+        GeminiService geminiService = mock(GeminiService.class);
+        TutorChatMessageRepository chatRepo = mock(TutorChatMessageRepository.class);
+        AuthService authService = mock(AuthService.class);
+
+        Classroom room = new Classroom();
+        room.setId(97L);
+        room.setSubjectName("เทคโนโลยีสารสนเทศ");
+        room.setGradeLevel("ม.5");
+        room.setScaffoldingLevel(2);
+
+        CourseMaterial algoDoc = new CourseMaterial();
+        algoDoc.setId(10L);
+        algoDoc.setClassroom(room);
+        algoDoc.setFileName("unit1-algorithm.pdf");
+        algoDoc.setPageNumber(1);
+        algoDoc.setContentChunk("บทที่ 1 อัลกอริทึมและผังงาน (Flowchart) การเขียนรหัสลำลอง Pseudocode เพื่อแก้ปัญหา".repeat(3));
+
+        UserAccount student = user(83L, "STUDENT", "โรงเรียน ก");
+        when(classroomRepo.findById(97L)).thenReturn(Optional.of(room));
+        when(enrollmentRepo.existsByClassroomIdAndStudentId(97L, 83L)).thenReturn(true);
+        when(authService.findTeacherDisplayNameByUserId(any())).thenReturn("Mr.ดัง");
+        when(materialRepo.findByClassroomId(97L)).thenReturn(List.of(algoDoc));
+        when(geminiService.generateQueryEmbedding(anyString(), anyInt())).thenReturn(List.of());
+        when(chatRepo.findTop60ByStudentIdAndClassroomIdOrderByCreatedAtDesc(83L, 97L)).thenReturn(List.of());
+        when(chatRepo.findTop120ByClassroomIdAndRoleAndCreatedAtAfterOrderByCreatedAtDesc(any(), any(), any()))
+                .thenReturn(List.of());
+
+        ChatbotController controller = new ChatbotController(
+                classroomRepo, enrollmentRepo, materialRepo, geminiService, mock(MaterialIngestionService.class),
+                mock(AiPersonaRepository.class), mock(FaqCacheEntryRepository.class), chatRepo,
+                mock(StudentActivityRepository.class), mock(StudentGoalItemRepository.class),
+                new BehaviorRiskService(), new RateLimitService(), authService, objectMapper);
+
+        ChatbotController.ChatRequest broadReq = new ChatbotController.ChatRequest(
+                List.of(new ChatbotController.ChatTurn("user",
+                        "ช่วยอธิบายปูพื้นฐานบทเรียนนี้ทีละขั้นตอนด้วยตัวอย่างง่าย ๆ แล้วชวนฉันคิดไปด้วยกันหน่อย")),
+                97L, "", "น้องภัส", "ม.5", 0, false, 0, 0, 2, 0, 0, 0, 2, null, "NORMAL", 0, 0, false, null);
+
+        Object prepared = ReflectionTestUtils.invokeMethod(controller, "prepareChat", student, broadReq);
+        assertNotNull(prepared);
+        String prompt = ReflectionTestUtils.invokeMethod(prepared, "systemPrompt");
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> refs = ReflectionTestUtils.invokeMethod(prepared, "referencedSources");
+        assertNotNull(prompt);
+        assertTrue(prompt.contains("อัลกอริทึมและผังงาน"));
+        assertFalse(prompt.contains("[unit1-algorithm.pdf · หน้า 1]"));
+        assertEquals(List.of(), refs);
     }
 
     private ChatbotController buildBonusTestChatbot(

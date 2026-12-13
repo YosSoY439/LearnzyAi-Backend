@@ -400,6 +400,9 @@ class GeminiServiceRetryTest {
         assertTrue(!service.needsIncompleteReplyRecovery(
                 "Step 1: กฎข้อที่ 1\nวัตถุจะรักษาสภาพการเคลื่อนที่เดิมจนกว่าจะมี **แรงลัพธ์** มากระทำครับ",
                 "STOP", "อธิบายกฎของนิวตันข้อที่ 1"));
+        assertTrue(service.needsIncompleteReplyRecovery(
+                "สวัสดีครับ! พี่ LZ ดีใจมาก ๆ เลยนะครับ\n\nสำหรับในวิชาเทคโนโลยีสารสนเทศ บท",
+                "STOP", "ช่วยปูพื้นฐานและสรุปภาพรวมเรื่องสำคัญของวิชาเทคโนโลยีสารสนเทศหน่อย"));
     }
 
     @Test

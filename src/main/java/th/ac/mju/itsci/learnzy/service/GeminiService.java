@@ -938,6 +938,10 @@ public class GeminiService {
             if (hasUnclosedBold(visible) || hasDanglingTrailingLine(visible)) {
                 return true;
             }
+            String cleanQuery = latestUserText == null ? "" : latestUserText.trim().toLowerCase();
+            if (visible.length() >= 40 && !isSimplePrompt(cleanQuery) && !endsWithNaturalSentenceEnding(visible)) {
+                return true;
+            }
         }
         if (!hasValidQuickQuiz) {
             String cleanQuery = latestUserText == null ? "" : latestUserText.trim().toLowerCase();
@@ -969,6 +973,26 @@ public class GeminiService {
             idx += 2;
         }
         return (count % 2) != 0;
+    }
+
+    private static boolean endsWithNaturalSentenceEnding(String visible) {
+        if (visible == null || visible.isBlank()) {
+            return false;
+        }
+        String trimmed = visible.stripTrailing();
+        char last = trimmed.charAt(trimmed.length() - 1);
+        if ("?!.…\"')]}»`".indexOf(last) >= 0 || last == '\u201D' || last == '\u2019') {
+            return true;
+        }
+        String[] endings = {
+                "ครับ", "ค่ะ", "คะ", "นะ", "ไหม", "มั้ย", "เลย", "กัน", "ด้วย", "เถอะ", "ได้", "อยู่", "แล้ว", "จ้า", "จ้ะ"
+        };
+        for (String ending : endings) {
+            if (trimmed.endsWith(ending)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static boolean hasDanglingTrailingLine(String visible) {
@@ -1048,9 +1072,10 @@ public class GeminiService {
             if (recoveredText.isBlank()) {
                 return;
             }
-            String delta = cleanPrefix.isEmpty()
-                    ? recoveredText.stripLeading()
-                    : "\n\n" + recoveredText.stripLeading();
+            String joiner = cleanPrefix.isEmpty()
+                    ? ""
+                    : (!endsWithNaturalSentenceEnding(cleanPrefix) ? " " : "\n\n");
+            String delta = joiner + recoveredText.stripLeading();
             fullReply.setLength(0);
             if (!cleanPrefix.isEmpty()) {
                 fullReply.append(cleanPrefix);
