@@ -19,11 +19,14 @@ import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.mock.web.MockHttpServletResponse;
 import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.test.util.ReflectionTestUtils;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.web.context.request.async.AsyncRequestNotUsableException;
 import org.springframework.web.filter.CorsFilter;
 import org.springframework.web.server.ResponseStatusException;
 import org.springframework.web.servlet.resource.NoResourceFoundException;
 import th.ac.mju.itsci.learnzy.config.WebConfig;
 import th.ac.mju.itsci.learnzy.controller.ApiExceptionHandler;
+import th.ac.mju.itsci.learnzy.controller.AssignmentController;
 import th.ac.mju.itsci.learnzy.controller.AuthController;
 import th.ac.mju.itsci.learnzy.controller.ChatbotController;
 import th.ac.mju.itsci.learnzy.controller.SchoolController;
@@ -63,6 +66,7 @@ import th.ac.mju.itsci.learnzy.service.RateLimitService;
 import tools.jackson.databind.ObjectMapper;
 
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
@@ -2041,6 +2045,23 @@ class LearnZySecurityAndCoreUnitTests {
         Map<String, Integer> progress = (Map<String, Integer>) chatResult.get("serverProgressByTopic");
         assertNotNull(progress);
         assertEquals(100, progress.get("lesson-แรงและการเคลื่อนที่"));
+    }
+
+    @Test
+    void productionHardeningHandlerAndTransactionGuards() throws NoSuchMethodException {
+        ApiExceptionHandler handler = new ApiExceptionHandler();
+
+        assertNull(handler.handleAsyncRequestNotUsable(new AsyncRequestNotUsableException("Broken pipe")));
+        assertNull(handler.handleUnexpected(new RuntimeException(new IOException("Broken pipe"))));
+
+        ResponseEntity<Map<String, Object>> unexpected = handler.handleUnexpected(
+                new IllegalStateException("unexpected failure"));
+        assertNotNull(unexpected);
+        assertEquals(HttpStatus.INTERNAL_SERVER_ERROR, unexpected.getStatusCode());
+
+        assertFalse(AssignmentController.class
+                .getMethod("generateAiDraftFeedback", String.class, Long.class)
+                .isAnnotationPresent(Transactional.class));
     }
 
     private static UserAccount user(Long id, String role, String school) {

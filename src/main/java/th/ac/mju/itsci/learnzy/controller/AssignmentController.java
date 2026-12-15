@@ -301,7 +301,6 @@ public class AssignmentController {
     }
 
     @PostMapping("/api/teacher/assignments/submissions/{submissionId}/ai-draft")
-    @Transactional
     public Map<String, Object> generateAiDraftFeedback(
             @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authHeader,
             @PathVariable("submissionId") Long submissionId) {

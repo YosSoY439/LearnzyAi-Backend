@@ -9,11 +9,13 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
+import org.springframework.web.context.request.async.AsyncRequestNotUsableException;
 import org.springframework.web.context.request.async.AsyncRequestTimeoutException;
 import org.springframework.web.multipart.MaxUploadSizeExceededException;
 import org.springframework.web.server.ResponseStatusException;
 import org.springframework.web.servlet.resource.NoResourceFoundException;
 
+import java.io.IOException;
 import java.util.Map;
 
 @RestControllerAdvice
@@ -94,8 +96,18 @@ public class ApiExceptionHandler {
                 ));
     }
 
+    @ExceptionHandler(AsyncRequestNotUsableException.class)
+    public ResponseEntity<Void> handleAsyncRequestNotUsable(AsyncRequestNotUsableException exception) {
+        log.debug("Client disconnected during async/SSE response: {}", exception.getMessage());
+        return null;
+    }
+
     @ExceptionHandler(Exception.class)
     public ResponseEntity<Map<String, Object>> handleUnexpected(Exception exception) {
+        if (isClientDisconnect(exception)) {
+            log.debug("Client disconnected during response: {}", exception.getMessage());
+            return null;
+        }
         log.error("Unhandled API exception", exception);
         return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
                 .contentType(MediaType.APPLICATION_JSON)
@@ -104,5 +116,22 @@ public class ApiExceptionHandler {
                         "error", "Internal Server Error",
                         "message", "ระบบขัดข้องชั่วคราว กรุณาลองใหม่อีกครั้ง"
                 ));
+    }
+
+    private static boolean isClientDisconnect(Throwable throwable) {
+        Throwable current = throwable;
+        for (int depth = 0; current != null && depth < 10; depth++, current = current.getCause()) {
+            if (current instanceof AsyncRequestNotUsableException
+                    || "ClientAbortException".equals(current.getClass().getSimpleName())) {
+                return true;
+            }
+            if (current instanceof IOException) {
+                String msg = current.getMessage() == null ? "" : current.getMessage().toLowerCase();
+                if (msg.contains("broken pipe") || msg.contains("connection reset") || msg.contains("aborted")) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 }
